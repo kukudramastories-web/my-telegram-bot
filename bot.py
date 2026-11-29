@@ -55,35 +55,35 @@ SYSTEM_PROMPT = (
     "4. Keep replies very short, natural, and plain text like a normal person texting fast."
 )
 
-# --- AUTO-DETECT LATEST WORKING MODELS ---
-async def find_gemini_model(session):
-    global cached_gemini_model
+# --- AUTO-FETCH WORKING MODEL LISTS ---
+async def get_gemini_candidates(session):
     if cached_gemini_model:
-        return cached_gemini_model
+        return [cached_gemini_model]
+    candidates = []
     try:
         url = f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_KEY}"
         async with session.get(url, timeout=10) as resp:
             if resp.status == 200:
                 res = await resp.json()
-                models = res.get("models", [])
-                for m in models:
+                for m in res.get("models", []):
                     name = m.get("name", "")
+                    low = name.lower()
                     methods = m.get("supportedGenerationMethods", [])
-                    if "generateContent" in methods and "flash" in name.lower() and "tts" not in name.lower() and "image" not in name.lower():
-                        cached_gemini_model = name
-                        return name
-                for m in models:
-                    if "generateContent" in m.get("supportedGenerationMethods", []):
-                        cached_gemini_model = m.get("name")
-                        return cached_gemini_model
+                    if "generateContent" in methods and "flash" in low:
+                        if not any(x in low for x in ["tts", "image", "audio", "live", "embedding", "2.0", "1.5"]):
+                            candidates.append(name)
     except Exception:
         pass
-    return "models/gemini-2.0-flash"
+    # Newer models ko pehle try karne ke liye reverse
+    candidates.reverse()
+    if "models/gemini-flash-latest" not in candidates:
+        candidates.insert(0, "models/gemini-flash-latest")
+    return candidates[:6]
 
-async def find_groq_model(session):
-    global cached_groq_model
+async def get_groq_candidates(session):
     if cached_groq_model:
-        return cached_groq_model
+        return [cached_groq_model]
+    candidates = []
     try:
         url = "https://api.groq.com/openai/v1/models"
         headers = {"Authorization": f"Bearer {GROQ_KEY}"}
@@ -93,12 +93,11 @@ async def find_groq_model(session):
                 for m in res.get("data", []):
                     mid = m.get("id", "")
                     low = mid.lower()
-                    if "llama" in low and "guard" not in low and "whisper" not in low and "vision" not in low:
-                        cached_groq_model = mid
-                        return mid
+                    if not any(x in low for x in ["whisper", "tts", "guard", "prompt", "embed", "vision", "playai", "safeguard", "compound"]):
+                        candidates.append(mid)
     except Exception:
         pass
-    return "llama-3.1-8b-instant"
+    return candidates[:6]
 
 # --- MULTI-AI ENGINE (Gemini -> Groq -> OpenRouter) ---
 async def get_ai_reply(user_text, debug=False):
@@ -107,55 +106,61 @@ async def get_ai_reply(user_text, debug=False):
     errors = []
 
     async with aiohttp.ClientSession() as session:
-        # 1st Priority: Gemini (Auto-detected Flash model)
+        # 1st Priority: Gemini
         if GEMINI_KEY and (now >= gemini_cooldown_until or debug):
-            try:
-                model_name = await find_gemini_model(session)
-                url = f"https://generativelanguage.googleapis.com/v1beta/{model_name}:generateContent?key={GEMINI_KEY}"
-                payload = {
-                    "contents": [{"parts": [{"text": f"{SYSTEM_PROMPT}\n\nMessage: {user_text}\nReply:"}]}]
-                }
-                async with session.post(url, json=payload, timeout=15) as resp:
-                    if resp.status == 200:
-                        res = await resp.json()
-                        txt = res["candidates"][0]["content"]["parts"][0]["text"].strip()
-                        return (f"Gemini ({model_name}) OK: {txt}", None) if debug else txt
-                    else:
-                        body = (await resp.text())[:120]
-                        errors.append(f"Gemini {resp.status}: {body}")
-                        cached_gemini_model = None
-                        if resp.status == 429:
+            for model_name in await get_gemini_candidates(session):
+                try:
+                    url = f"https://generativelanguage.googleapis.com/v1beta/{model_name}:generateContent?key={GEMINI_KEY}"
+                    payload = {
+                        "contents": [{"parts": [{"text": f"{SYSTEM_PROMPT}\n\nMessage: {user_text}\nReply:"}]}]
+                    }
+                    async with session.post(url, json=payload, timeout=15) as resp:
+                        if resp.status == 200:
+                            res = await resp.json()
+                            parts = res.get("candidates", [{}])[0].get("content", {}).get("parts", [])
+                            txt = "".join(p.get("text", "") for p in parts).strip()
+                            if txt:
+                                cached_gemini_model = model_name
+                                return (f"Gemini ({model_name}) OK: {txt}", None) if debug else txt
+                        elif resp.status == 429:
                             gemini_cooldown_until = now + 3600
-            except Exception as e:
-                errors.append(f"Gemini Err: {e}")
+                            errors.append(f"Gemini 429 (Limit Full)")
+                            break
+                        else:
+                            cached_gemini_model = None
+                            errors.append(f"Gemini {model_name} HTTP {resp.status}")
+                except Exception as e:
+                    errors.append(f"Gemini Err: {e}")
 
-        # 2nd Priority: Groq (Auto-detected Llama model)
+        # 2nd Priority: Groq
         if GROQ_KEY:
-            try:
-                groq_model = await find_groq_model(session)
-                url = "https://api.groq.com/openai/v1/chat/completions"
-                headers = {"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"}
-                payload = {
-                    "model": groq_model,
-                    "messages": [
-                        {"role": "system", "content": SYSTEM_PROMPT},
-                        {"role": "user", "content": user_text}
-                    ],
-                    "max_tokens": 80
-                }
-                async with session.post(url, headers=headers, json=payload, timeout=15) as resp:
-                    if resp.status == 200:
-                        res = await resp.json()
-                        txt = res["choices"][0]["message"]["content"].strip()
-                        return (f"Groq ({groq_model}) OK: {txt}", None) if debug else txt
-                    else:
-                        body = (await resp.text())[:120]
-                        errors.append(f"Groq {resp.status}: {body}")
-                        cached_groq_model = None
-            except Exception as e:
-                errors.append(f"Groq Err: {e}")
+            for groq_model in await get_groq_candidates(session):
+                try:
+                    url = "https://api.groq.com/openai/v1/chat/completions"
+                    headers = {"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"}
+                    payload = {
+                        "model": groq_model,
+                        "messages": [
+                            {"role": "system", "content": SYSTEM_PROMPT},
+                            {"role": "user", "content": user_text}
+                        ],
+                        "max_tokens": 80
+                    }
+                    async with session.post(url, headers=headers, json=payload, timeout=15) as resp:
+                        if resp.status == 200:
+                            res = await resp.json()
+                            msg_obj = res.get("choices", [{}])[0].get("message", {})
+                            txt = (msg_obj.get("content") or "").strip()
+                            if txt:
+                                cached_groq_model = groq_model
+                                return (f"Groq ({groq_model}) OK: {txt}", None) if debug else txt
+                        else:
+                            cached_groq_model = None
+                            errors.append(f"Groq {groq_model} HTTP {resp.status}")
+                except Exception as e:
+                    errors.append(f"Groq Err: {e}")
 
-        # 3rd Priority: OpenRouter (Auto Free Router)
+        # 3rd Priority: OpenRouter
         if OPENROUTER_KEY:
             try:
                 url = "https://openrouter.ai/api/v1/chat/completions"
@@ -171,16 +176,19 @@ async def get_ai_reply(user_text, debug=False):
                 async with session.post(url, headers=headers, json=payload, timeout=15) as resp:
                     if resp.status == 200:
                         res = await resp.json()
-                        txt = res["choices"][0]["message"]["content"].strip()
-                        return (f"OpenRouter OK: {txt}", None) if debug else txt
+                        msg_obj = res.get("choices", [{}])[0].get("message", {})
+                        txt = (msg_obj.get("content") or "").strip()
+                        if txt:
+                            return (f"OpenRouter OK: {txt}", None) if debug else txt
+                        else:
+                            errors.append("OpenRouter empty reply")
                     else:
-                        body = (await resp.text())[:120]
-                        errors.append(f"OpenRouter {resp.status}: {body}")
+                        errors.append(f"OpenRouter HTTP {resp.status}")
             except Exception as e:
                 errors.append(f"OpenRouter Err: {e}")
 
     if debug:
-        return (None, "\n".join(errors) if errors else "Koi API key set nahi hai")
+        return (None, "\n".join(errors[:6]) if errors else "Koi API key set nahi hai")
     return None
 
 def clean_text(text):
