@@ -15,9 +15,9 @@ from telethon.tl.types import ChannelParticipantsAdmins
 API_ID = int(os.environ.get("API_ID"))
 API_HASH = os.environ.get("API_HASH")
 SESSION_STRING = os.environ.get("SESSION_STRING")
-GEMINI_KEY = os.environ.get("GEMINI_KEY", "")
-GROQ_KEY = os.environ.get("GROQ_KEY", "")
-OPENROUTER_KEY = os.environ.get("OPENROUTER_KEY", "")
+GEMINI_KEY = os.environ.get("GEMINI_KEY", "").strip()
+GROQ_KEY = os.environ.get("GROQ_KEY", "").strip()
+OPENROUTER_KEY = os.environ.get("OPENROUTER_KEY", "").strip()
 PORT = int(os.environ.get("PORT", 8080))
 
 IST = pytz.timezone("Asia/Kolkata")
@@ -54,12 +54,14 @@ SYSTEM_PROMPT = (
 )
 
 # --- MULTI-AI ENGINE (Gemini -> Groq -> OpenRouter) ---
-async def get_ai_reply(user_text):
+async def get_ai_reply(user_text, debug=False):
     global gemini_cooldown_until
     now = time.time()
+    errors = []
 
     async with aiohttp.ClientSession() as session:
-        if GEMINI_KEY and now >= gemini_cooldown_until:
+        # 1st Priority: Gemini
+        if GEMINI_KEY and (now >= gemini_cooldown_until or debug):
             try:
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_KEY}"
                 payload = {
@@ -68,12 +70,19 @@ async def get_ai_reply(user_text):
                 async with session.post(url, json=payload, timeout=15) as resp:
                     if resp.status == 200:
                         res = await resp.json()
-                        return res["candidates"][0]["content"]["parts"][0]["text"].strip()
-                    elif resp.status == 429:
-                        gemini_cooldown_until = now + 3600
-            except Exception:
-                pass
+                        txt = res["candidates"][0]["content"]["parts"][0]["text"].strip()
+                        return (f"Gemini OK: {txt}", None) if debug else txt
+                    else:
+                        err_msg = f"Gemini HTTP {resp.status}"
+                        errors.append(err_msg)
+                        print(err_msg)
+                        if resp.status == 429:
+                            gemini_cooldown_until = now + 3600
+            except Exception as e:
+                errors.append(f"Gemini Err: {e}")
+                print(f"Gemini Err: {e}")
 
+        # 2nd Priority: Groq
         if GROQ_KEY:
             try:
                 url = "https://api.groq.com/openai/v1/chat/completions"
@@ -89,10 +98,17 @@ async def get_ai_reply(user_text):
                 async with session.post(url, headers=headers, json=payload, timeout=15) as resp:
                     if resp.status == 200:
                         res = await resp.json()
-                        return res["choices"][0]["message"]["content"].strip()
-            except Exception:
-                pass
+                        txt = res["choices"][0]["message"]["content"].strip()
+                        return (f"Groq OK: {txt}", None) if debug else txt
+                    else:
+                        err_msg = f"Groq HTTP {resp.status}"
+                        errors.append(err_msg)
+                        print(err_msg)
+            except Exception as e:
+                errors.append(f"Groq Err: {e}")
+                print(f"Groq Err: {e}")
 
+        # 3rd Priority: OpenRouter
         if OPENROUTER_KEY:
             try:
                 url = "https://openrouter.ai/api/v1/chat/completions"
@@ -108,10 +124,18 @@ async def get_ai_reply(user_text):
                 async with session.post(url, headers=headers, json=payload, timeout=15) as resp:
                     if resp.status == 200:
                         res = await resp.json()
-                        return res["choices"][0]["message"]["content"].strip()
-            except Exception:
-                pass
+                        txt = res["choices"][0]["message"]["content"].strip()
+                        return (f"OpenRouter OK: {txt}", None) if debug else txt
+                    else:
+                        err_msg = f"OpenRouter HTTP {resp.status}"
+                        errors.append(err_msg)
+                        print(err_msg)
+            except Exception as e:
+                errors.append(f"OpenRouter Err: {e}")
+                print(f"OpenRouter Err: {e}")
 
+    if debug:
+        return (None, " | ".join(errors) if errors else "Koi API key set nahi hai")
     return None
 
 def clean_text(text):
@@ -135,6 +159,16 @@ async def send_to_all_groups(msg_text):
     return sent_count
 
 # --- SELF COMMANDS ---
+@client.on(events.NewMessage(outgoing=True, pattern=r"^\.testai (.+)"))
+async def test_ai_cmd(event):
+    msg = event.pattern_match.group(1).strip()
+    await event.edit("AI test kar raha hu...")
+    ok, err = await get_ai_reply(msg, debug=True)
+    if ok:
+        await event.edit(ok)
+    else:
+        await event.edit(f"AI Fail hua:\n{err}")
+
 @client.on(events.NewMessage(outgoing=True, pattern=r"^\.all (.+)"))
 async def broadcast_all_cmd(event):
     msg = event.pattern_match.group(1).strip()
@@ -264,7 +298,7 @@ async def dm_auto_reply(event):
             await asyncio.sleep(random.uniform(2, 4))
         await event.reply(data["dm_reply"])
 
-# --- GROUP AI CHATTING ---
+# --- GROUP AI CHATTING (Tag/Mention Priority + Cooldown) ---
 @client.on(events.NewMessage(incoming=True, func=lambda e: e.is_group))
 async def group_ai_chat(event):
     if not data["ai_enabled"]:
@@ -278,7 +312,10 @@ async def group_ai_chat(event):
 
     chat_id = event.chat_id
     now = time.time()
-    if now - last_group_reply.get(chat_id, 0) < 20:
+    is_tagged = bool(event.mentioned)
+
+    # Agar tag kiya hai toh cooldown bypass hoga, warna 20 sec gap
+    if not is_tagged and (now - last_group_reply.get(chat_id, 0) < 20):
         return
     last_group_reply[chat_id] = now
 
@@ -289,7 +326,7 @@ async def group_ai_chat(event):
     if not reply_text:
         return
 
-    await asyncio.sleep(random.uniform(10, 25))
+    await asyncio.sleep(random.uniform(8, 18))
     async with client.action(chat_id, "typing"):
         await asyncio.sleep(random.uniform(3, 5))
     await event.reply(reply_text)
