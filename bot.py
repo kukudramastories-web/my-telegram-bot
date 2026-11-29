@@ -11,7 +11,7 @@ from telethon import TelegramClient, events
 from telethon.sessions import StringSession
 from telethon.tl.types import ChannelParticipantsAdmins
 
-# --- CONFIG (Render Environment Variables se aayega) ---
+# --- CONFIG ---
 API_ID = int(os.environ.get("API_ID"))
 API_HASH = os.environ.get("API_HASH")
 SESSION_STRING = os.environ.get("SESSION_STRING")
@@ -23,7 +23,6 @@ PORT = int(os.environ.get("PORT", 8080))
 IST = pytz.timezone("Asia/Kolkata")
 DATA_FILE = "bot_data.json"
 
-# --- DEFAULT DATA ---
 def load_data():
     if os.path.exists(DATA_FILE):
         with open(DATA_FILE, "r") as f:
@@ -60,7 +59,6 @@ async def get_ai_reply(user_text):
     now = time.time()
 
     async with aiohttp.ClientSession() as session:
-        # 1st Priority: Gemini Flash
         if GEMINI_KEY and now >= gemini_cooldown_until:
             try:
                 url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_KEY}"
@@ -72,11 +70,10 @@ async def get_ai_reply(user_text):
                         res = await resp.json()
                         return res["candidates"][0]["content"]["parts"][0]["text"].strip()
                     elif resp.status == 429:
-                        gemini_cooldown_until = now + 3600  # 1 ghante baad wapas Gemini try karega
+                        gemini_cooldown_until = now + 3600
             except Exception:
                 pass
 
-        # 2nd Priority: Groq (Llama 3)
         if GROQ_KEY:
             try:
                 url = "https://api.groq.com/openai/v1/chat/completions"
@@ -96,7 +93,6 @@ async def get_ai_reply(user_text):
             except Exception:
                 pass
 
-        # 3rd Priority: OpenRouter (Free Backup)
         if OPENROUTER_KEY:
             try:
                 url = "https://openrouter.ai/api/v1/chat/completions"
@@ -123,10 +119,9 @@ def clean_text(text):
         text = text.replace(ch, "")
     return text.strip()
 
-# --- TELEGRAM CLIENT ---
 client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
 
-# --- SELF COMMANDS (Sirf aapke liye) ---
+# --- SELF COMMANDS ---
 @client.on(events.NewMessage(outgoing=True, pattern=r"^\.setdm (.+)"))
 async def set_dm_cmd(event):
     data["dm_reply"] = event.pattern_match.group(1).strip()
@@ -168,6 +163,18 @@ async def daily_cmd(event):
     save_data()
     await event.edit(f"Daily schedule set ho gaya roz {time_str} IST par jayega ID: {sched_id}")
 
+@client.on(events.NewMessage(outgoing=True, pattern=r"^\.dailyall (\d{2}:\d{2}) (.+)"))
+async def daily_all_cmd(event):
+    time_str = event.pattern_match.group(1)
+    msg = event.pattern_match.group(2).strip()
+    sched_id = str(int(time.time() * 1000))[-5:]
+    data["schedules"].append({
+        "id": sched_id, "type": "daily_all",
+        "time": time_str, "msg": msg, "last_sent": ""
+    })
+    save_data()
+    await event.edit(f"Saare GCs ke liye daily schedule set ho gaya roz {time_str} IST par jayega ID: {sched_id}")
+
 @client.on(events.NewMessage(outgoing=True, pattern=r"^\.listschedule$"))
 async def list_sched_cmd(event):
     if not data["schedules"]:
@@ -175,7 +182,9 @@ async def list_sched_cmd(event):
         return
     lines = ["Active Schedules:"]
     for s in data["schedules"]:
-        if s["type"] == "daily":
+        if s["type"] == "daily_all":
+            lines.append(f"ID {s['id']} | ALL GCs Daily {s['time']} IST | {s['msg']}")
+        elif s["type"] == "daily":
             lines.append(f"ID {s['id']} | Daily {s['time']} IST | {s['msg']}")
         else:
             mins = max(0, int((s["run_at"] - time.time()) / 60))
@@ -193,7 +202,7 @@ async def del_sched_cmd(event):
     else:
         await event.edit("Ye ID nahi mili")
 
-# --- TAG ALL (Aap + Group Admins dono ke liye) ---
+# --- TAG ALL (Aap + Group Admins) ---
 async def is_admin_or_self(event):
     if event.out:
         return True
@@ -234,7 +243,7 @@ async def stoptag_cmd(event):
         active_tags[event.chat_id] = False
         await event.reply("Tagging rok di gayi hai")
 
-# --- FIXED 1-TIME DM AUTO-REPLY (0 AI Credit) ---
+# --- FIXED 1-TIME DM AUTO-REPLY ---
 @client.on(events.NewMessage(incoming=True, func=lambda e: e.is_private))
 async def dm_auto_reply(event):
     sender = await event.get_sender()
@@ -249,7 +258,7 @@ async def dm_auto_reply(event):
             await asyncio.sleep(random.uniform(2, 4))
         await event.reply(data["dm_reply"])
 
-# --- GROUP AI CHATTING (Human-like delay + typing) ---
+# --- GROUP AI CHATTING ---
 @client.on(events.NewMessage(incoming=True, func=lambda e: e.is_group))
 async def group_ai_chat(event):
     if not data["ai_enabled"]:
@@ -263,7 +272,6 @@ async def group_ai_chat(event):
 
     chat_id = event.chat_id
     now = time.time()
-    # Spam se bachne ke liye har group me 20 sec ka cooldown
     if now - last_group_reply.get(chat_id, 0) < 20:
         return
     last_group_reply[chat_id] = now
@@ -275,7 +283,6 @@ async def group_ai_chat(event):
     if not reply_text:
         return
 
-    # Late reply + real typing status
     await asyncio.sleep(random.uniform(10, 25))
     async with client.action(chat_id, "typing"):
         await asyncio.sleep(random.uniform(3, 5))
@@ -300,13 +307,23 @@ async def scheduler_loop():
                     await client.send_message(s["chat_id"], s["msg"])
                     s["last_sent"] = curr_date
                     changed = True
+                elif s["type"] == "daily_all" and s["time"] == curr_hm and s.get("last_sent") != curr_date:
+                    s["last_sent"] = curr_date
+                    save_data()
+                    async for dialog in client.iter_dialogs():
+                        if dialog.is_group:
+                            try:
+                                await client.send_message(dialog.id, s["msg"])
+                                await asyncio.sleep(random.uniform(2.5, 4.5))
+                            except Exception:
+                                pass
             except Exception:
                 pass
         if changed:
             save_data()
         await asyncio.sleep(15)
 
-# --- KEEP-ALIVE WEB SERVER (Render Free Tier ke liye) ---
+# --- KEEP-ALIVE WEB SERVER ---
 async def handle_ping(request):
     return web.Response(text="Bot is alive!")
 
