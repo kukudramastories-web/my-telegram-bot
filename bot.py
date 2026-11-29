@@ -121,7 +121,27 @@ def clean_text(text):
 
 client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
 
+# --- HELPER: SAARE GROUPS ME SAFE BROADCAST ---
+async def send_to_all_groups(msg_text):
+    sent_count = 0
+    async for dialog in client.iter_dialogs():
+        if dialog.is_group:
+            try:
+                await client.send_message(dialog.id, msg_text)
+                sent_count += 1
+                await asyncio.sleep(random.uniform(2.5, 4.5))
+            except Exception:
+                await asyncio.sleep(3)
+    return sent_count
+
 # --- SELF COMMANDS ---
+@client.on(events.NewMessage(outgoing=True, pattern=r"^\.all (.+)"))
+async def broadcast_all_cmd(event):
+    msg = event.pattern_match.group(1).strip()
+    await event.edit("Saare groups me message bhej raha hu...")
+    count = await send_to_all_groups(msg)
+    await event.edit(f"Done! {count} groups me message bhej diya gaya")
+
 @client.on(events.NewMessage(outgoing=True, pattern=r"^\.setdm (.+)"))
 async def set_dm_cmd(event):
     data["dm_reply"] = event.pattern_match.group(1).strip()
@@ -145,46 +165,32 @@ async def timer_cmd(event):
     run_at = time.time() + (amount * mult)
     sched_id = str(int(time.time() * 1000))[-5:]
     data["schedules"].append({
-        "id": sched_id, "type": "timer", "chat_id": event.chat_id,
+        "id": sched_id, "type": "timer",
         "run_at": run_at, "msg": msg
     })
     save_data()
-    await event.edit(f"Timer set ho gaya ({amount}{unit} baad jayega) ID: {sched_id}")
+    await event.edit(f"Timer set ho gaya ({amount}{unit} baad saare GCs me jayega) ID: {sched_id}")
 
-@client.on(events.NewMessage(outgoing=True, pattern=r"^\.daily (\d{2}:\d{2}) (.+)"))
+@client.on(events.NewMessage(outgoing=True, pattern=r"^\.(?:daily|dailyall) (\d{2}:\d{2}) (.+)"))
 async def daily_cmd(event):
     time_str = event.pattern_match.group(1)
     msg = event.pattern_match.group(2).strip()
     sched_id = str(int(time.time() * 1000))[-5:]
     data["schedules"].append({
-        "id": sched_id, "type": "daily", "chat_id": event.chat_id,
+        "id": sched_id, "type": "daily",
         "time": time_str, "msg": msg, "last_sent": ""
     })
     save_data()
-    await event.edit(f"Daily schedule set ho gaya roz {time_str} IST par jayega ID: {sched_id}")
-
-@client.on(events.NewMessage(outgoing=True, pattern=r"^\.dailyall (\d{2}:\d{2}) (.+)"))
-async def daily_all_cmd(event):
-    time_str = event.pattern_match.group(1)
-    msg = event.pattern_match.group(2).strip()
-    sched_id = str(int(time.time() * 1000))[-5:]
-    data["schedules"].append({
-        "id": sched_id, "type": "daily_all",
-        "time": time_str, "msg": msg, "last_sent": ""
-    })
-    save_data()
-    await event.edit(f"Saare GCs ke liye daily schedule set ho gaya roz {time_str} IST par jayega ID: {sched_id}")
+    await event.edit(f"Daily schedule set ho gaya roz {time_str} IST par saare GCs me jayega ID: {sched_id}")
 
 @client.on(events.NewMessage(outgoing=True, pattern=r"^\.listschedule$"))
 async def list_sched_cmd(event):
     if not data["schedules"]:
         await event.edit("Koi schedule set nahi hai")
         return
-    lines = ["Active Schedules:"]
+    lines = ["Active Schedules (All GCs):"]
     for s in data["schedules"]:
-        if s["type"] == "daily_all":
-            lines.append(f"ID {s['id']} | ALL GCs Daily {s['time']} IST | {s['msg']}")
-        elif s["type"] == "daily":
+        if s["type"] in ("daily", "daily_all"):
             lines.append(f"ID {s['id']} | Daily {s['time']} IST | {s['msg']}")
         else:
             mins = max(0, int((s["run_at"] - time.time()) / 60))
@@ -288,7 +294,7 @@ async def group_ai_chat(event):
         await asyncio.sleep(random.uniform(3, 5))
     await event.reply(reply_text)
 
-# --- UNLIMITED SCHEDULER LOOP ---
+# --- UNLIMITED SCHEDULER LOOP (ALL GCs) ---
 async def scheduler_loop():
     while True:
         now_ts = time.time()
@@ -300,23 +306,13 @@ async def scheduler_loop():
         for s in list(data["schedules"]):
             try:
                 if s["type"] == "timer" and now_ts >= s["run_at"]:
-                    await client.send_message(s["chat_id"], s["msg"])
                     data["schedules"].remove(s)
                     changed = True
-                elif s["type"] == "daily" and s["time"] == curr_hm and s.get("last_sent") != curr_date:
-                    await client.send_message(s["chat_id"], s["msg"])
+                    asyncio.create_task(send_to_all_groups(s["msg"]))
+                elif s["type"] in ("daily", "daily_all") and s["time"] == curr_hm and s.get("last_sent") != curr_date:
                     s["last_sent"] = curr_date
                     changed = True
-                elif s["type"] == "daily_all" and s["time"] == curr_hm and s.get("last_sent") != curr_date:
-                    s["last_sent"] = curr_date
-                    save_data()
-                    async for dialog in client.iter_dialogs():
-                        if dialog.is_group:
-                            try:
-                                await client.send_message(dialog.id, s["msg"])
-                                await asyncio.sleep(random.uniform(2.5, 4.5))
-                            except Exception:
-                                pass
+                    asyncio.create_task(send_to_all_groups(s["msg"]))
             except Exception:
                 pass
         if changed:
