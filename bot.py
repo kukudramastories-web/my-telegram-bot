@@ -42,6 +42,8 @@ data = load_data()
 active_tags = {}
 gemini_cooldown_until = 0
 last_group_reply = {}
+cached_gemini_model = None
+cached_groq_model = None
 
 SYSTEM_PROMPT = (
     "You are a real human chatting casually in a Telegram group. "
@@ -53,17 +55,63 @@ SYSTEM_PROMPT = (
     "4. Keep replies very short, natural, and plain text like a normal person texting fast."
 )
 
+# --- AUTO-DETECT LATEST WORKING MODELS ---
+async def find_gemini_model(session):
+    global cached_gemini_model
+    if cached_gemini_model:
+        return cached_gemini_model
+    try:
+        url = f"https://generativelanguage.googleapis.com/v1beta/models?key={GEMINI_KEY}"
+        async with session.get(url, timeout=10) as resp:
+            if resp.status == 200:
+                res = await resp.json()
+                models = res.get("models", [])
+                for m in models:
+                    name = m.get("name", "")
+                    methods = m.get("supportedGenerationMethods", [])
+                    if "generateContent" in methods and "flash" in name.lower() and "tts" not in name.lower() and "image" not in name.lower():
+                        cached_gemini_model = name
+                        return name
+                for m in models:
+                    if "generateContent" in m.get("supportedGenerationMethods", []):
+                        cached_gemini_model = m.get("name")
+                        return cached_gemini_model
+    except Exception:
+        pass
+    return "models/gemini-2.0-flash"
+
+async def find_groq_model(session):
+    global cached_groq_model
+    if cached_groq_model:
+        return cached_groq_model
+    try:
+        url = "https://api.groq.com/openai/v1/models"
+        headers = {"Authorization": f"Bearer {GROQ_KEY}"}
+        async with session.get(url, headers=headers, timeout=10) as resp:
+            if resp.status == 200:
+                res = await resp.json()
+                for m in res.get("data", []):
+                    mid = m.get("id", "")
+                    low = mid.lower()
+                    if "llama" in low and "guard" not in low and "whisper" not in low and "vision" not in low:
+                        cached_groq_model = mid
+                        return mid
+    except Exception:
+        pass
+    return "llama-3.1-8b-instant"
+
 # --- MULTI-AI ENGINE (Gemini -> Groq -> OpenRouter) ---
 async def get_ai_reply(user_text, debug=False):
-    global gemini_cooldown_until
+    global gemini_cooldown_until, cached_gemini_model, cached_groq_model
     now = time.time()
     errors = []
 
     async with aiohttp.ClientSession() as session:
-        # 1st Priority: Gemini
+        # 1st Priority: Gemini (Auto-detected Flash model)
         if GEMINI_KEY and (now >= gemini_cooldown_until or debug):
             try:
-                url = f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_KEY}"
+                model_name = await find_gemini_model(session)
+                url = f"https://generativelanguage.googleapis.com/v1beta/{model_name}:generateContent?key={GEMINI_KEY}"
                 payload = {
                     "contents": [{"parts": [{"text": f"{SYSTEM_PROMPT}\n\nMessage: {user_text}\nReply:"}]}]
                 }
@@ -71,24 +119,24 @@ async def get_ai_reply(user_text, debug=False):
                     if resp.status == 200:
                         res = await resp.json()
                         txt = res["candidates"][0]["content"]["parts"][0]["text"].strip()
-                        return (f"Gemini OK: {txt}", None) if debug else txt
+                        return (f"Gemini ({model_name}) OK: {txt}", None) if debug else txt
                     else:
-                        err_msg = f"Gemini HTTP {resp.status}"
-                        errors.append(err_msg)
-                        print(err_msg)
+                        body = (await resp.text())[:120]
+                        errors.append(f"Gemini {resp.status}: {body}")
+                        cached_gemini_model = None
                         if resp.status == 429:
                             gemini_cooldown_until = now + 3600
             except Exception as e:
                 errors.append(f"Gemini Err: {e}")
-                print(f"Gemini Err: {e}")
 
-        # 2nd Priority: Groq
+        # 2nd Priority: Groq (Auto-detected Llama model)
         if GROQ_KEY:
             try:
+                groq_model = await find_groq_model(session)
                 url = "https://api.groq.com/openai/v1/chat/completions"
                 headers = {"Authorization": f"Bearer {GROQ_KEY}", "Content-Type": "application/json"}
                 payload = {
-                    "model": "llama-3.3-70b-versatile",
+                    "model": groq_model,
                     "messages": [
                         {"role": "system", "content": SYSTEM_PROMPT},
                         {"role": "user", "content": user_text}
@@ -99,22 +147,21 @@ async def get_ai_reply(user_text, debug=False):
                     if resp.status == 200:
                         res = await resp.json()
                         txt = res["choices"][0]["message"]["content"].strip()
-                        return (f"Groq OK: {txt}", None) if debug else txt
+                        return (f"Groq ({groq_model}) OK: {txt}", None) if debug else txt
                     else:
-                        err_msg = f"Groq HTTP {resp.status}"
-                        errors.append(err_msg)
-                        print(err_msg)
+                        body = (await resp.text())[:120]
+                        errors.append(f"Groq {resp.status}: {body}")
+                        cached_groq_model = None
             except Exception as e:
                 errors.append(f"Groq Err: {e}")
-                print(f"Groq Err: {e}")
 
-        # 3rd Priority: OpenRouter
+        # 3rd Priority: OpenRouter (Auto Free Router)
         if OPENROUTER_KEY:
             try:
                 url = "https://openrouter.ai/api/v1/chat/completions"
                 headers = {"Authorization": f"Bearer {OPENROUTER_KEY}", "Content-Type": "application/json"}
                 payload = {
-                    "model": "meta-llama/llama-3.3-70b-instruct:free",
+                    "model": "openrouter/free",
                     "messages": [
                         {"role": "system", "content": SYSTEM_PROMPT},
                         {"role": "user", "content": user_text}
@@ -127,15 +174,13 @@ async def get_ai_reply(user_text, debug=False):
                         txt = res["choices"][0]["message"]["content"].strip()
                         return (f"OpenRouter OK: {txt}", None) if debug else txt
                     else:
-                        err_msg = f"OpenRouter HTTP {resp.status}"
-                        errors.append(err_msg)
-                        print(err_msg)
+                        body = (await resp.text())[:120]
+                        errors.append(f"OpenRouter {resp.status}: {body}")
             except Exception as e:
                 errors.append(f"OpenRouter Err: {e}")
-                print(f"OpenRouter Err: {e}")
 
     if debug:
-        return (None, " | ".join(errors) if errors else "Koi API key set nahi hai")
+        return (None, "\n".join(errors) if errors else "Koi API key set nahi hai")
     return None
 
 def clean_text(text):
@@ -314,7 +359,6 @@ async def group_ai_chat(event):
     now = time.time()
     is_tagged = bool(event.mentioned)
 
-    # Agar tag kiya hai toh cooldown bypass hoga, warna 20 sec gap
     if not is_tagged and (now - last_group_reply.get(chat_id, 0) < 20):
         return
     last_group_reply[chat_id] = now
