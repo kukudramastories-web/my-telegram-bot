@@ -31,7 +31,7 @@ async def send_to_all_groups(client, msg_text):
                 await asyncio.sleep(4)
     return sent_count
 
-# --- HAR ID KE LIYE ALAG BOT INSTANCE ---
+# --- SEPARATE BOT INSTANCE FOR EACH ID ---
 async def run_account(key_name, session_str):
     data_file = f"data_{key_name}.json"
 
@@ -40,7 +40,7 @@ async def run_account(key_name, session_str):
             with open(data_file, "r") as f:
                 return json.load(f)
         return {
-            "dm_reply": "Hey abhi thoda busy hu baad me baat krta hu",
+            "dm_reply": "Hey, I'm a bit busy right now. I'll text you later.",
             "replied_dms": [],
             "schedules": []
         }
@@ -52,14 +52,14 @@ async def run_account(key_name, session_str):
     data = load_data()
     client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
 
-    # 1. DM Auto-Reply set karna (Saved Messages se)
+    # 1. Set DM Auto-Reply (from Saved Messages)
     @client.on(events.NewMessage(outgoing=True, pattern=r"^\.setdm (.+)"))
     async def set_dm_cmd(event):
         data["dm_reply"] = event.pattern_match.group(1).strip()
         save_data()
-        await event.edit(f"DM auto reply update ho gaya:\n{data['dm_reply']}")
+        await event.edit(f"DM auto-reply updated:\n{data['dm_reply']}")
 
-    # 2. Daily Schedule (Unlimited, Saare GCs ke liye)
+    # 2. Daily Schedule (Unlimited, All Groups)
     @client.on(events.NewMessage(outgoing=True, pattern=r"^\.daily (\d{2}:\d{2}) (.+)"))
     async def daily_cmd(event):
         time_str = event.pattern_match.group(1)
@@ -72,12 +72,12 @@ async def run_account(key_name, session_str):
             "last_sent": ""
         })
         save_data()
-        await event.edit(f"Daily schedule set ho gaya roz {time_str} IST par saare GCs me jayega\nID: {sched_id}")
+        await event.edit(f"Daily schedule set for {time_str} IST across all groups.\nID: {sched_id}")
 
     @client.on(events.NewMessage(outgoing=True, pattern=r"^\.listschedule$"))
     async def list_sched_cmd(event):
         if not data["schedules"]:
-            await event.edit("Koi schedule set nahi hai")
+            await event.edit("No active schedules found.")
             return
         lines = [f"Active Schedules ({key_name}):"]
         for s in data["schedules"]:
@@ -91,17 +91,17 @@ async def run_account(key_name, session_str):
         data["schedules"] = [s for s in data["schedules"] if s["id"] != target_id]
         save_data()
         if len(data["schedules"]) < before:
-            await event.edit(f"Schedule {target_id} delete ho gaya")
+            await event.edit(f"Schedule {target_id} deleted.")
         else:
-            await event.edit("Ye ID nahi mili")
+            await event.edit("Schedule ID not found.")
 
-    # 3. Manual Broadcast (Jab mann kare saare GCs me bhejein)
+    # 3. Manual Broadcast (Send to all groups anytime)
     @client.on(events.NewMessage(outgoing=True, pattern=r"^\.all (.+)"))
     async def broadcast_all_cmd(event):
         msg = event.pattern_match.group(1).strip()
-        await event.edit("Saare groups me safely message bhej raha hu...")
+        await event.edit("Sending message safely to all groups...")
         count = await send_to_all_groups(client, msg)
-        await event.edit(f"Done! {count} groups me message bhej diya gaya")
+        await event.edit(f"Done! Message sent to {count} groups.")
 
     # Fixed 1-Time DM Auto-Reply
     @client.on(events.NewMessage(incoming=True, func=lambda e: e.is_private))
@@ -166,7 +166,7 @@ async def main():
             tasks.append(run_account(k, v.strip()))
 
     if not tasks:
-        print("Koi SESSION_ variable nahi mila! Render Environment me SESSION_1 add karein.")
+        print("No SESSION_ variable found! Add SESSION_1 in Render Environment.")
         while True:
             await asyncio.sleep(60)
     else:
