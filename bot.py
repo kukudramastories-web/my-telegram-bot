@@ -73,8 +73,13 @@ async def run_account(key_name, session_str):
     data = load_data()
     client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
 
+    # --- VERSION CHECK ---
+    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*ping\s*$"))
+    async def ping_cmd(event):
+        await event.edit(f"Bot is LIVE ({key_name}) - Active Groups v2 ready!")
+
     # --- MANAGE ACTIVE GROUPS LIST ---
-    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*addactive$"))
+    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*addactive\s*$"))
     async def add_active_cmd(event):
         if not event.is_group:
             await event.edit("Use this command inside a group.")
@@ -89,7 +94,7 @@ async def run_account(key_name, session_str):
         await asyncio.sleep(3)
         await event.delete()
 
-    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*delactive$"))
+    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*delactive\s*$"))
     async def del_active_cmd(event):
         if not event.is_group:
             await event.edit("Use this command inside a group.")
@@ -104,7 +109,7 @@ async def run_account(key_name, session_str):
         await asyncio.sleep(3)
         await event.delete()
 
-    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*listactive$"))
+    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*listactive\s*$"))
     async def list_active_cmd(event):
         if not data["active_groups"]:
             await event.edit("No active groups added yet.")
@@ -120,14 +125,14 @@ async def run_account(key_name, session_str):
         await event.edit("\n".join(lines))
 
     # --- 1. SET DM AUTO-REPLY ---
-    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*setdm (.+)"))
+    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*setdm\s+(.+)"))
     async def set_dm_cmd(event):
         data["dm_reply"] = event.pattern_match.group(1).strip()
         save_data()
         await event.edit(f"DM auto-reply updated:\n{data['dm_reply']}")
 
     # --- 2. SCHEDULES (ALL GROUPS & ACTIVE GROUPS) ---
-    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*daily (\d{2}:\d{2}) (.+)"))
+    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*daily\s+(\d{2}:\d{2})\s+(.+)"))
     async def daily_cmd(event):
         time_str = event.pattern_match.group(1)
         msg = event.pattern_match.group(2).strip()
@@ -143,7 +148,7 @@ async def run_account(key_name, session_str):
         save_data()
         await event.edit(f"Daily schedule set for {time_str} IST (All Groups).\nID: {sched_id}")
 
-    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*activedaily (\d{2}:\d{2}) (.+)"))
+    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*activedaily\s+(\d{2}:\d{2})\s+(.+)"))
     async def active_daily_cmd(event):
         time_str = event.pattern_match.group(1)
         msg = event.pattern_match.group(2).strip()
@@ -159,7 +164,7 @@ async def run_account(key_name, session_str):
         save_data()
         await event.edit(f"Daily schedule set for {time_str} IST (Active Groups only).\nID: {sched_id}")
 
-    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*activeevery (\d+) (.+)"))
+    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*activeevery\s+(\d+)\s+(.+)"))
     async def active_every_cmd(event):
         mins = int(event.pattern_match.group(1))
         msg = event.pattern_match.group(2).strip()
@@ -178,7 +183,7 @@ async def run_account(key_name, session_str):
         save_data()
         await event.edit(f"Repeating timer set: every {mins} mins (Active Groups only).\nID: {sched_id}")
 
-    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*listschedule$"))
+    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*listschedule\s*$"))
     async def list_sched_cmd(event):
         if not data["schedules"]:
             await event.edit("No active schedules found.")
@@ -192,7 +197,7 @@ async def run_account(key_name, session_str):
                 lines.append(f"ID {s['id']} | [{target_tag}] {s['time']} IST | {s['msg']}")
         await event.edit("\n".join(lines))
 
-    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*delschedule (\w+)"))
+    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*delschedule\s+(\w+)\s*$"))
     async def del_sched_cmd(event):
         target_id = event.pattern_match.group(1)
         before = len(data["schedules"])
@@ -204,14 +209,14 @@ async def run_account(key_name, session_str):
             await event.edit("Schedule ID not found.")
 
     # --- 3. MANUAL BROADCASTS ---
-    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*all (.+)"))
+    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*all\s+(.+)"))
     async def broadcast_all_cmd(event):
         msg = event.pattern_match.group(1).strip()
         await event.edit("Sending message safely to all groups...")
         count = await send_to_all_groups(client, msg)
         await event.edit(f"Done! Message sent to {count} groups.")
 
-    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*activeall (.+)"))
+    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*activeall\s+(.+)"))
     async def broadcast_active_cmd(event):
         if not data["active_groups"]:
             await event.edit("No active groups added yet. Use .addactive inside a group first.")
