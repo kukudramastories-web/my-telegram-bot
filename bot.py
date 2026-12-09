@@ -1,3 +1,4 @@
+
 import os
 import json
 import time
@@ -16,7 +17,7 @@ API_HASH = os.environ.get("API_HASH")
 PORT = int(os.environ.get("PORT", 8080))
 IST = pytz.timezone("Asia/Kolkata")
 
-# --- SAFE BROADCAST (6-12 sec gap + FloodWait protection) ---
+# --- SAFE BROADCAST: ALL GROUPS ---
 async def send_to_all_groups(client, msg_text):
     sent_count = 0
     async for dialog in client.iter_dialogs():
@@ -31,6 +32,20 @@ async def send_to_all_groups(client, msg_text):
                 await asyncio.sleep(4)
     return sent_count
 
+# --- SAFE BROADCAST: ACTIVE GROUPS ONLY ---
+async def send_to_active_groups(client, active_ids, msg_text):
+    sent_count = 0
+    for chat_id in list(active_ids):
+        try:
+            await client.send_message(chat_id, msg_text)
+            sent_count += 1
+            await asyncio.sleep(random.uniform(6.0, 12.0))
+        except FloodWaitError as e:
+            await asyncio.sleep(e.seconds + 5)
+        except Exception:
+            await asyncio.sleep(4)
+    return sent_count
+
 # --- SEPARATE BOT INSTANCE FOR EACH ID ---
 async def run_account(key_name, session_str):
     data_file = f"data_{key_name}.json"
@@ -38,10 +53,16 @@ async def run_account(key_name, session_str):
     def load_data():
         if os.path.exists(data_file):
             with open(data_file, "r") as f:
-                return json.load(f)
+                d = json.load(f)
+                d.setdefault("active_groups", [])
+                d.setdefault("schedules", [])
+                d.setdefault("replied_dms", [])
+                d.setdefault("dm_reply", "Hey, I'm a bit busy right now. I'll text you later.")
+                return d
         return {
             "dm_reply": "Hey, I'm a bit busy right now. I'll text you later.",
             "replied_dms": [],
+            "active_groups": [],
             "schedules": []
         }
 
@@ -52,39 +73,126 @@ async def run_account(key_name, session_str):
     data = load_data()
     client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
 
-    # 1. Set DM Auto-Reply (from Saved Messages)
-    @client.on(events.NewMessage(outgoing=True, pattern=r"^\.setdm (.+)"))
+    # --- MANAGE ACTIVE GROUPS LIST ---
+    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*addactive$"))
+    async def add_active_cmd(event):
+        if not event.is_group:
+            await event.edit("Use this command inside a group.")
+            return
+        cid = event.chat_id
+        if cid not in data["active_groups"]:
+            data["active_groups"].append(cid)
+            save_data()
+            await event.edit("Added to Active Groups list.")
+        else:
+            await event.edit("Already in Active Groups list.")
+        await asyncio.sleep(3)
+        await event.delete()
+
+    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*delactive$"))
+    async def del_active_cmd(event):
+        if not event.is_group:
+            await event.edit("Use this command inside a group.")
+            return
+        cid = event.chat_id
+        if cid in data["active_groups"]:
+            data["active_groups"].remove(cid)
+            save_data()
+            await event.edit("Removed from Active Groups list.")
+        else:
+            await event.edit("This group is not in the Active list.")
+        await asyncio.sleep(3)
+        await event.delete()
+
+    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*listactive$"))
+    async def list_active_cmd(event):
+        if not data["active_groups"]:
+            await event.edit("No active groups added yet.")
+            return
+        lines = [f"Active Groups ({len(data['active_groups'])}):"]
+        for cid in data["active_groups"]:
+            try:
+                ent = await client.get_entity(cid)
+                title = getattr(ent, "title", str(cid))
+            except Exception:
+                title = str(cid)
+            lines.append(f"- {title} ({cid})")
+        await event.edit("\n".join(lines))
+
+    # --- 1. SET DM AUTO-REPLY ---
+    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*setdm (.+)"))
     async def set_dm_cmd(event):
         data["dm_reply"] = event.pattern_match.group(1).strip()
         save_data()
         await event.edit(f"DM auto-reply updated:\n{data['dm_reply']}")
 
-    # 2. Daily Schedule (Unlimited, All Groups)
-    @client.on(events.NewMessage(outgoing=True, pattern=r"^\.daily (\d{2}:\d{2}) (.+)"))
+    # --- 2. SCHEDULES (ALL GROUPS & ACTIVE GROUPS) ---
+    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*daily (\d{2}:\d{2}) (.+)"))
     async def daily_cmd(event):
         time_str = event.pattern_match.group(1)
         msg = event.pattern_match.group(2).strip()
         sched_id = str(int(time.time() * 1000))[-5:]
         data["schedules"].append({
             "id": sched_id,
+            "type": "daily",
+            "target": "all",
             "time": time_str,
             "msg": msg,
             "last_sent": ""
         })
         save_data()
-        await event.edit(f"Daily schedule set for {time_str} IST across all groups.\nID: {sched_id}")
+        await event.edit(f"Daily schedule set for {time_str} IST (All Groups).\nID: {sched_id}")
 
-    @client.on(events.NewMessage(outgoing=True, pattern=r"^\.listschedule$"))
+    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*activedaily (\d{2}:\d{2}) (.+)"))
+    async def active_daily_cmd(event):
+        time_str = event.pattern_match.group(1)
+        msg = event.pattern_match.group(2).strip()
+        sched_id = str(int(time.time() * 1000))[-5:]
+        data["schedules"].append({
+            "id": sched_id,
+            "type": "daily",
+            "target": "active",
+            "time": time_str,
+            "msg": msg,
+            "last_sent": ""
+        })
+        save_data()
+        await event.edit(f"Daily schedule set for {time_str} IST (Active Groups only).\nID: {sched_id}")
+
+    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*activeevery (\d+) (.+)"))
+    async def active_every_cmd(event):
+        mins = int(event.pattern_match.group(1))
+        msg = event.pattern_match.group(2).strip()
+        if mins < 5:
+            await event.edit("Minimum interval is 5 minutes for account safety.")
+            return
+        sched_id = str(int(time.time() * 1000))[-5:]
+        data["schedules"].append({
+            "id": sched_id,
+            "type": "every",
+            "target": "active",
+            "interval": mins,
+            "msg": msg,
+            "next_run": time.time() + (mins * 60)
+        })
+        save_data()
+        await event.edit(f"Repeating timer set: every {mins} mins (Active Groups only).\nID: {sched_id}")
+
+    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*listschedule$"))
     async def list_sched_cmd(event):
         if not data["schedules"]:
             await event.edit("No active schedules found.")
             return
         lines = [f"Active Schedules ({key_name}):"]
         for s in data["schedules"]:
-            lines.append(f"ID {s['id']} | {s['time']} IST | {s['msg']}")
+            target_tag = "ACTIVE" if s.get("target") == "active" else "ALL"
+            if s.get("type") == "every":
+                lines.append(f"ID {s['id']} | [{target_tag}] Every {s['interval']}m | {s['msg']}")
+            else:
+                lines.append(f"ID {s['id']} | [{target_tag}] {s['time']} IST | {s['msg']}")
         await event.edit("\n".join(lines))
 
-    @client.on(events.NewMessage(outgoing=True, pattern=r"^\.delschedule (\w+)"))
+    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*delschedule (\w+)"))
     async def del_sched_cmd(event):
         target_id = event.pattern_match.group(1)
         before = len(data["schedules"])
@@ -95,15 +203,25 @@ async def run_account(key_name, session_str):
         else:
             await event.edit("Schedule ID not found.")
 
-    # 3. Manual Broadcast (Send to all groups anytime)
-    @client.on(events.NewMessage(outgoing=True, pattern=r"^\.all (.+)"))
+    # --- 3. MANUAL BROADCASTS ---
+    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*all (.+)"))
     async def broadcast_all_cmd(event):
         msg = event.pattern_match.group(1).strip()
         await event.edit("Sending message safely to all groups...")
         count = await send_to_all_groups(client, msg)
         await event.edit(f"Done! Message sent to {count} groups.")
 
-    # Fixed 1-Time DM Auto-Reply
+    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*activeall (.+)"))
+    async def broadcast_active_cmd(event):
+        if not data["active_groups"]:
+            await event.edit("No active groups added yet. Use .addactive inside a group first.")
+            return
+        msg = event.pattern_match.group(1).strip()
+        await event.edit("Sending message safely to Active Groups...")
+        count = await send_to_active_groups(client, data["active_groups"], msg)
+        await event.edit(f"Done! Message sent to {count} active groups.")
+
+    # --- FIXED 1-TIME DM AUTO-REPLY ---
     @client.on(events.NewMessage(incoming=True, func=lambda e: e.is_private))
     async def dm_auto_reply(event):
         sender = await event.get_sender()
@@ -118,9 +236,10 @@ async def run_account(key_name, session_str):
                 await asyncio.sleep(random.uniform(2, 4))
             await event.reply(data["dm_reply"])
 
-    # Scheduler Loop
+    # --- SCHEDULER LOOP ---
     async def scheduler_loop():
         while True:
+            now_ts = time.time()
             now_ist = datetime.now(IST)
             curr_hm = now_ist.strftime("%H:%M")
             curr_date = now_ist.strftime("%Y-%m-%d")
@@ -128,12 +247,25 @@ async def run_account(key_name, session_str):
 
             for s in list(data["schedules"]):
                 try:
-                    if s["time"] == curr_hm and s.get("last_sent") != curr_date:
+                    stype = s.get("type", "daily")
+                    target = s.get("target", "all")
+
+                    if stype == "daily" and s["time"] == curr_hm and s.get("last_sent") != curr_date:
                         s["last_sent"] = curr_date
                         changed = True
-                        asyncio.create_task(send_to_all_groups(client, s["msg"]))
+                        if target == "active":
+                            asyncio.create_task(send_to_active_groups(client, data["active_groups"], s["msg"]))
+                        else:
+                            asyncio.create_task(send_to_all_groups(client, s["msg"]))
+
+                    elif stype == "every" and now_ts >= s.get("next_run", 0):
+                        s["next_run"] = now_ts + (s["interval"] * 60)
+                        changed = True
+                        if target == "active":
+                            asyncio.create_task(send_to_active_groups(client, data["active_groups"], s["msg"]))
                 except Exception:
                     pass
+
             if changed:
                 save_data()
             await asyncio.sleep(15)
