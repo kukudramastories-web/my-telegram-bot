@@ -75,7 +75,7 @@ async def run_account(key_name, session_str):
     # --- VERSION CHECK ---
     @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*ping\s*$"))
     async def ping_cmd(event):
-        await event.edit(f"Bot is LIVE ({key_name}) - Active Groups v2 ready!")
+        await event.edit(f"Bot is LIVE ({key_name}) - All features ready!")
 
     # --- MANAGE ACTIVE GROUPS LIST ---
     @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*addactive\s*$"))
@@ -275,7 +275,11 @@ async def run_account(key_name, session_str):
             await asyncio.sleep(15)
 
     try:
-        await client.start()
+        await client.connect()
+        if not await client.is_user_authorized():
+            print(f"[{key_name}] Session expired/invalid! Skipping this ID.")
+            await client.disconnect()
+            return
         print(f"[{key_name}] Successfully started!")
         asyncio.create_task(scheduler_loop())
         await client.run_until_disconnected()
