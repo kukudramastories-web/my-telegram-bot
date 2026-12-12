@@ -1,313 +1,304 @@
-
 import os
-import json
-import time
-import random
 import asyncio
+import random
+from collections import deque
 from datetime import datetime
 import pytz
+import aiohttp
 from aiohttp import web
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
-from telethon.errors import FloodWaitError
+from telethon.tl.types import ChannelParticipantsAdmins
 
-# --- CONFIG ---
-API_ID = int(os.environ.get("API_ID"))
-API_HASH = os.environ.get("API_HASH")
-PORT = int(os.environ.get("PORT", 8080))
+# ================= CONFIG =================
+API_ID = int(os.environ.get("API_ID", 0))
+API_HASH = os.environ.get("API_HASH", "")
+SESSION_STRING = os.environ.get("SESSION_STRING", "")
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "")
+PORT = int(os.environ.get("PORT", 10000))
+
 IST = pytz.timezone("Asia/Kolkata")
 
-# --- SAFE BROADCAST: ALL GROUPS ---
-async def send_to_all_groups(client, msg_text):
-    sent_count = 0
+client = TelegramClient(StringSession(SESSION_STRING), API_ID, API_HASH)
+
+# ================= STATE =================
+AI_ENABLED = True  # By default ON
+reply_queue = asyncio.Queue()
+chat_memory = {}  # {(chat_id, sender_id): deque(maxlen=6)}
+tagall_running = {}  # {chat_id: bool}
+
+daily_schedules = []  # [{"id": 1, "chat_id": int, "time": "06:00", "text": str, "last_sent": ""}]
+schedule_counter = 1
+dm_auto_text = None
+
+SYSTEM_PROMPT = (
+    "You are a normal human chatting on Telegram. "
+    "Reply in the EXACT same language and script the user used (Hinglish, Hindi, or English). "
+    "Keep replies very short, natural, and to the point (maximum 1 to 2 short sentences). "
+    "Never say you are an AI, bot, or assistant. No extra gyaan, no bullet points, no robotic greetings."
+)
+
+
+# ================= GROQ FREE AI =================
+async def get_ai_reply(chat_id, sender_id, user_text):
+    if not GROQ_API_KEY:
+        return None
+
+    key = (chat_id, sender_id)
+    if key not in chat_memory:
+        chat_memory[key] = deque(maxlen=6)
+
+    chat_memory[key].append({"role": "user", "content": user_text})
+
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}] + list(chat_memory[key])
+
+    url = "https://api.groq.com/openai/v1/chat/completions"
+    headers = {
+        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    payload = {
+        "model": "llama-3.3-70b-versatile",
+        "messages": messages,
+        "temperature": 0.7,
+        "max_tokens": 120,
+    }
+
+    try:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(url, headers=headers, json=payload, timeout=20) as resp:
+                if resp.status == 200:
+                    data = await resp.json()
+                    reply = data["choices"][0]["message"]["content"].strip()
+                    chat_memory[key].append({"role": "assistant", "content": reply})
+                    return reply
+    except Exception as e:
+        print(f"AI Error: {e}")
+    return None
+
+
+# ================= 1-BY-1 REPLY WORKER =================
+async def reply_worker():
+    while True:
+        event = await reply_queue.get()
+        try:
+            if not AI_ENABLED:
+                reply_queue.task_done()
+                continue
+
+            user_text = event.raw_text.strip()
+            if not user_text:
+                reply_queue.task_done()
+                continue
+
+            # Mark as read (seen)
+            await client.send_read_acknowledge(event.chat_id, event.message)
+            await asyncio.sleep(random.uniform(1.0, 2.5))
+
+            # Generate AI reply
+            reply = await get_ai_reply(event.chat_id, event.sender_id, user_text)
+            if reply:
+                # Show natural typing status
+                typing_time = min(max(len(reply) * 0.05, 2.0), 5.5)
+                async with client.action(event.chat_id, "typing"):
+                    await asyncio.sleep(typing_time)
+                await event.reply(reply)
+
+            # Small gap before picking next person from queue
+            await asyncio.sleep(random.uniform(1.5, 3.0))
+        except Exception as e:
+            print(f"Queue Worker Error: {e}")
+        finally:
+            reply_queue.task_done()
+
+
+# ================= INCOMING MESSAGES (AUTO AI) =================
+@client.on(events.NewMessage(incoming=True))
+async def handle_incoming(event):
+    if not AI_ENABLED:
+        return
+
+    sender = await event.get_sender()
+    if not sender or getattr(sender, "bot", False):
+        return
+
+    # Private DM: reply if AI is ON (and optional .setdm)
+    if event.is_private:
+        if dm_auto_text:
+            await event.reply(dm_auto_text)
+        else:
+            await reply_queue.put(event)
+        return
+
+    # Group: reply only when tagged or replied to
+    if event.is_group and event.mentioned:
+        await reply_queue.put(event)
+
+
+# ================= MASTER ON / OFF COMMANDS =================
+@client.on(events.NewMessage(outgoing=True, pattern=r"^\.aion$"))
+async def cmd_aion(event):
+    global AI_ENABLED
+    AI_ENABLED = True
+    await event.edit("AI auto-reply ON kar diya gaya hai.")
+
+
+@client.on(events.NewMessage(outgoing=True, pattern=r"^\.aioff$"))
+async def cmd_aioff(event):
+    global AI_ENABLED
+    AI_ENABLED = False
+    await event.edit("AI auto-reply OFF kar diya gaya hai.")
+
+
+# ================= ADMIN TAG-ALL COMMANDS =================
+@client.on(events.NewMessage(outgoing=True, pattern=r"^\.tagall(?:\s+(.*))?$"))
+async def cmd_tagall(event):
+    if not event.is_group:
+        await event.edit("Ye command sirf groups mein kaam karega.")
+        return
+
+    chat_id = event.chat_id
+    if tagall_running.get(chat_id):
+        await event.edit("Tag-all pehle se chal raha hai. Rokne ke liye .stoptag bhejo.")
+        return
+
+    msg_text = event.pattern_match.group(1) or "Sab log dhyan do!"
+    await event.delete()
+
+    tagall_running[chat_id] = True
+    try:
+        members = []
+        async for user in client.iter_participants(chat_id):
+            if not user.bot and not user.deleted:
+                name = user.first_name or "Member"
+                members.append(f"[{name}](tg://user?id={user.id})")
+
+        # Safe batches of 5 members with 3.5 sec gap
+        for i in range(0, len(members), 5):
+            if not tagall_running.get(chat_id):
+                break
+            batch = " ".join(members[i : i + 5])
+            await client.send_message(chat_id, f"{msg_text}\n\n{batch}")
+            await asyncio.sleep(3.5)
+    except Exception as e:
+        print(f"TagAll Error: {e}")
+    finally:
+        tagall_running[chat_id] = False
+
+
+@client.on(events.NewMessage(outgoing=True, pattern=r"^\.stoptag$"))
+async def cmd_stoptag(event):
+    tagall_running[event.chat_id] = False
+    await event.edit("Tag-all rok diya gaya hai.")
+
+
+# ================= OLD FEATURES (SCHEDULE, DM, ALL) =================
+@client.on(events.NewMessage(outgoing=True, pattern=r"^\.setdm(?:\s+(.*))?$"))
+async def cmd_setdm(event):
+    global dm_auto_text
+    text = event.pattern_match.group(1)
+    if not text or text.lower() == "off":
+        dm_auto_text = None
+        await event.edit("Fixed DM reply OFF. Ab DM mein AI reply karega.")
+    else:
+        dm_auto_text = text
+        await event.edit(f"Fixed DM reply set: {text}")
+
+
+@client.on(events.NewMessage(outgoing=True, pattern=r"^\.daily\s+(\d{2}:\d{2})\s+(.+)$"))
+async def cmd_daily(event):
+    global schedule_counter
+    time_str = event.pattern_match.group(1)
+    text = event.pattern_match.group(2)
+    daily_schedules.append({
+        "id": schedule_counter,
+        "chat_id": event.chat_id,
+        "time": time_str,
+        "text": text,
+        "last_sent": "",
+    })
+    await event.edit(f"Schedule #{schedule_counter} set for {time_str} IST.")
+    schedule_counter += 1
+
+
+@client.on(events.NewMessage(outgoing=True, pattern=r"^\.listschedule$"))
+async def cmd_listschedule(event):
+    if not daily_schedules:
+        await event.edit("Koi active schedule nahi hai.")
+        return
+    lines = [f"#{s['id']} | {s['time']} IST | {s['text']}" for s in daily_schedules]
+    await event.edit("Active Schedules:\n" + "\n".join(lines))
+
+
+@client.on(events.NewMessage(outgoing=True, pattern=r"^\.delschedule\s+(\d+)$"))
+async def cmd_delschedule(event):
+    sid = int(event.pattern_match.group(1))
+    global daily_schedules
+    before = len(daily_schedules)
+    daily_schedules = [s for s in daily_schedules if s["id"] != sid]
+    if len(daily_schedules) < before:
+        await event.edit(f"Schedule #{sid} delete ho gaya.")
+    else:
+        await event.edit(f"Schedule #{sid} nahi mila.")
+
+
+@client.on(events.NewMessage(outgoing=True, pattern=r"^\.all\s+(.+)$"))
+async def cmd_all(event):
+    text = event.pattern_match.group(1)
+    await event.edit("Sabhi groups mein bhej raha hoon...")
+    sent = 0
     async for dialog in client.iter_dialogs():
         if dialog.is_group:
             try:
-                await client.send_message(dialog.id, msg_text)
-                sent_count += 1
-                await asyncio.sleep(random.uniform(6.0, 12.0))
-            except FloodWaitError as e:
-                await asyncio.sleep(e.seconds + 5)
+                await client.send_message(dialog.id, text)
+                sent += 1
+                await asyncio.sleep(2.5)
             except Exception:
-                await asyncio.sleep(4)
-    return sent_count
+                pass
+    await event.edit(f"Message {sent} groups mein bhej diya gaya.")
 
-# --- SAFE BROADCAST: ACTIVE GROUPS ONLY ---
-async def send_to_active_groups(client, active_ids, msg_text):
-    sent_count = 0
-    for chat_id in list(active_ids):
-        try:
-            await client.send_message(chat_id, msg_text)
-            sent_count += 1
-            await asyncio.sleep(random.uniform(6.0, 12.0))
-        except FloodWaitError as e:
-            await asyncio.sleep(e.seconds + 5)
-        except Exception:
-            await asyncio.sleep(4)
-    return sent_count
 
-# --- SEPARATE BOT INSTANCE FOR EACH ID ---
-async def run_account(key_name, session_str):
-    data_file = f"data_{key_name}.json"
+# ================= IST SCHEDULER LOOP =================
+async def scheduler_loop():
+    while True:
+        now = datetime.now(IST)
+        current_time = now.strftime("%H:%M")
+        today_str = now.strftime("%Y-%m-%d")
 
-    def load_data():
-        if os.path.exists(data_file):
-            with open(data_file, "r") as f:
-                d = json.load(f)
-                d.setdefault("active_groups", [])
-                d.setdefault("schedules", [])
-                d.setdefault("replied_dms", [])
-                d.setdefault("dm_reply", "Hey, I'm a bit busy right now. I'll text you later.")
-                return d
-        return {
-            "dm_reply": "Hey, I'm a bit busy right now. I'll text you later.",
-            "replied_dms": [],
-            "active_groups": [],
-            "schedules": []
-        }
-
-    def save_data():
-        with open(data_file, "w") as f:
-            json.dump(data, f, indent=2)
-
-    data = load_data()
-    client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
-
-    # --- VERSION CHECK ---
-    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*ping\s*$"))
-    async def ping_cmd(event):
-        await event.edit(f"Bot is LIVE ({key_name}) - Active Groups v2 ready!")
-
-    # --- MANAGE ACTIVE GROUPS LIST ---
-    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*addactive\s*$"))
-    async def add_active_cmd(event):
-        if not event.is_group:
-            await event.edit("Use this command inside a group.")
-            return
-        cid = event.chat_id
-        if cid not in data["active_groups"]:
-            data["active_groups"].append(cid)
-            save_data()
-            await event.edit("Added to Active Groups list.")
-        else:
-            await event.edit("Already in Active Groups list.")
-        await asyncio.sleep(3)
-        await event.delete()
-
-    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*delactive\s*$"))
-    async def del_active_cmd(event):
-        if not event.is_group:
-            await event.edit("Use this command inside a group.")
-            return
-        cid = event.chat_id
-        if cid in data["active_groups"]:
-            data["active_groups"].remove(cid)
-            save_data()
-            await event.edit("Removed from Active Groups list.")
-        else:
-            await event.edit("This group is not in the Active list.")
-        await asyncio.sleep(3)
-        await event.delete()
-
-    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*listactive\s*$"))
-    async def list_active_cmd(event):
-        if not data["active_groups"]:
-            await event.edit("No active groups added yet.")
-            return
-        lines = [f"Active Groups ({len(data['active_groups'])}):"]
-        for cid in data["active_groups"]:
-            try:
-                ent = await client.get_entity(cid)
-                title = getattr(ent, "title", str(cid))
-            except Exception:
-                title = str(cid)
-            lines.append(f"- {title} ({cid})")
-        await event.edit("\n".join(lines))
-
-    # --- 1. SET DM AUTO-REPLY ---
-    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*setdm\s+(.+)"))
-    async def set_dm_cmd(event):
-        data["dm_reply"] = event.pattern_match.group(1).strip()
-        save_data()
-        await event.edit(f"DM auto-reply updated:\n{data['dm_reply']}")
-
-    # --- 2. SCHEDULES (ALL GROUPS & ACTIVE GROUPS) ---
-    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*daily\s+(\d{2}:\d{2})\s+(.+)"))
-    async def daily_cmd(event):
-        time_str = event.pattern_match.group(1)
-        msg = event.pattern_match.group(2).strip()
-        sched_id = str(int(time.time() * 1000))[-5:]
-        data["schedules"].append({
-            "id": sched_id,
-            "type": "daily",
-            "target": "all",
-            "time": time_str,
-            "msg": msg,
-            "last_sent": ""
-        })
-        save_data()
-        await event.edit(f"Daily schedule set for {time_str} IST (All Groups).\nID: {sched_id}")
-
-    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*activedaily\s+(\d{2}:\d{2})\s+(.+)"))
-    async def active_daily_cmd(event):
-        time_str = event.pattern_match.group(1)
-        msg = event.pattern_match.group(2).strip()
-        sched_id = str(int(time.time() * 1000))[-5:]
-        data["schedules"].append({
-            "id": sched_id,
-            "type": "daily",
-            "target": "active",
-            "time": time_str,
-            "msg": msg,
-            "last_sent": ""
-        })
-        save_data()
-        await event.edit(f"Daily schedule set for {time_str} IST (Active Groups only).\nID: {sched_id}")
-
-    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*activeevery\s+(\d+)\s+(.+)"))
-    async def active_every_cmd(event):
-        mins = int(event.pattern_match.group(1))
-        msg = event.pattern_match.group(2).strip()
-        if mins < 5:
-            await event.edit("Minimum interval is 5 minutes for account safety.")
-            return
-        sched_id = str(int(time.time() * 1000))[-5:]
-        data["schedules"].append({
-            "id": sched_id,
-            "type": "every",
-            "target": "active",
-            "interval": mins,
-            "msg": msg,
-            "next_run": time.time() + (mins * 60)
-        })
-        save_data()
-        await event.edit(f"Repeating timer set: every {mins} mins (Active Groups only).\nID: {sched_id}")
-
-    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*listschedule\s*$"))
-    async def list_sched_cmd(event):
-        if not data["schedules"]:
-            await event.edit("No active schedules found.")
-            return
-        lines = [f"Active Schedules ({key_name}):"]
-        for s in data["schedules"]:
-            target_tag = "ACTIVE" if s.get("target") == "active" else "ALL"
-            if s.get("type") == "every":
-                lines.append(f"ID {s['id']} | [{target_tag}] Every {s['interval']}m | {s['msg']}")
-            else:
-                lines.append(f"ID {s['id']} | [{target_tag}] {s['time']} IST | {s['msg']}")
-        await event.edit("\n".join(lines))
-
-    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*delschedule\s+(\w+)\s*$"))
-    async def del_sched_cmd(event):
-        target_id = event.pattern_match.group(1)
-        before = len(data["schedules"])
-        data["schedules"] = [s for s in data["schedules"] if s["id"] != target_id]
-        save_data()
-        if len(data["schedules"]) < before:
-            await event.edit(f"Schedule {target_id} deleted.")
-        else:
-            await event.edit("Schedule ID not found.")
-
-    # --- 3. MANUAL BROADCASTS ---
-    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*all\s+(.+)"))
-    async def broadcast_all_cmd(event):
-        msg = event.pattern_match.group(1).strip()
-        await event.edit("Sending message safely to all groups...")
-        count = await send_to_all_groups(client, msg)
-        await event.edit(f"Done! Message sent to {count} groups.")
-
-    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*activeall\s+(.+)"))
-    async def broadcast_active_cmd(event):
-        if not data["active_groups"]:
-            await event.edit("No active groups added yet. Use .addactive inside a group first.")
-            return
-        msg = event.pattern_match.group(1).strip()
-        await event.edit("Sending message safely to Active Groups...")
-        count = await send_to_active_groups(client, data["active_groups"], msg)
-        await event.edit(f"Done! Message sent to {count} active groups.")
-
-    # --- FIXED 1-TIME DM AUTO-REPLY ---
-    @client.on(events.NewMessage(incoming=True, func=lambda e: e.is_private))
-    async def dm_auto_reply(event):
-        sender = await event.get_sender()
-        if not sender or sender.bot:
-            return
-        uid = sender.id
-        if uid not in data["replied_dms"]:
-            data["replied_dms"].append(uid)
-            save_data()
-            await asyncio.sleep(random.uniform(5, 10))
-            async with client.action(event.chat_id, "typing"):
-                await asyncio.sleep(random.uniform(2, 4))
-            await event.reply(data["dm_reply"])
-
-    # --- SCHEDULER LOOP ---
-    async def scheduler_loop():
-        while True:
-            now_ts = time.time()
-            now_ist = datetime.now(IST)
-            curr_hm = now_ist.strftime("%H:%M")
-            curr_date = now_ist.strftime("%Y-%m-%d")
-            changed = False
-
-            for s in list(data["schedules"]):
+        for s in daily_schedules:
+            if s["time"] == current_time and s["last_sent"] != today_str:
                 try:
-                    stype = s.get("type", "daily")
-                    target = s.get("target", "all")
+                    await client.send_message(s["chat_id"], s["text"])
+                    s["last_sent"] = today_str
+                except Exception as e:
+                    print(f"Schedule Error: {e}")
 
-                    if stype == "daily" and s["time"] == curr_hm and s.get("last_sent") != curr_date:
-                        s["last_sent"] = curr_date
-                        changed = True
-                        if target == "active":
-                            asyncio.create_task(send_to_active_groups(client, data["active_groups"], s["msg"]))
-                        else:
-                            asyncio.create_task(send_to_all_groups(client, s["msg"]))
+        await asyncio.sleep(20)
 
-                    elif stype == "every" and now_ts >= s.get("next_run", 0):
-                        s["next_run"] = now_ts + (s["interval"] * 60)
-                        changed = True
-                        if target == "active":
-                            asyncio.create_task(send_to_active_groups(client, data["active_groups"], s["msg"]))
-                except Exception:
-                    pass
 
-            if changed:
-                save_data()
-            await asyncio.sleep(15)
+# ================= RENDER KEEP-ALIVE SERVER =================
+async def health_check(request):
+    return web.Response(text="Bot is alive!")
 
-    try:
-        await client.start()
-        print(f"[{key_name}] Successfully started!")
-        asyncio.create_task(scheduler_loop())
-        await client.run_until_disconnected()
-    except Exception as e:
-        print(f"[{key_name}] Error/Stopped: {e}")
-
-# --- KEEP-ALIVE WEB SERVER ---
-async def handle_ping(request):
-    return web.Response(text="Multi-ID Bot is alive!")
 
 async def start_web_server():
     app = web.Application()
-    app.router.add_get("/", handle_ping)
+    app.router.add_get("/", health_check)
     runner = web.AppRunner(app)
     await runner.setup()
     site = web.TCPSite(runner, "0.0.0.0", PORT)
     await site.start()
 
+
+# ================= MAIN =================
 async def main():
     await start_web_server()
-    tasks = []
-    for k, v in os.environ.items():
-        if k.startswith("SESSION_") and v.strip():
-            tasks.append(run_account(k, v.strip()))
+    await client.start()
+    print("New AI Profile Bot Started!")
+    asyncio.create_task(reply_worker())
+    asyncio.create_task(scheduler_loop())
+    await client.run_until_disconnected()
 
-    if not tasks:
-        print("No SESSION_ variable found! Add SESSION_1 in Render Environment.")
-        while True:
-            await asyncio.sleep(60)
-    else:
-        await asyncio.gather(*tasks)
 
 if __name__ == "__main__":
     asyncio.run(main())
