@@ -1,4 +1,5 @@
 import os
+import re
 import json
 import time
 import random
@@ -8,13 +9,49 @@ import pytz
 from aiohttp import web
 from telethon import TelegramClient, events
 from telethon.sessions import StringSession
-from telethon.errors import FloodWaitError
+from telethon.tl.functions.channels import JoinChannelRequest
+from telethon.tl.functions.messages import ImportChatInviteRequest
+from telethon.errors import (
+    FloodWaitError,
+    UserAlreadyParticipantError,
+    InviteRequestSentError,
+)
 
 # --- CONFIG ---
 API_ID = int(os.environ.get("API_ID"))
 API_HASH = os.environ.get("API_HASH")
 PORT = int(os.environ.get("PORT", 8080))
 IST = pytz.timezone("Asia/Kolkata")
+DAILY_JOIN_LIMIT = 10
+
+# Optional permanent common group ID from Render Environment
+_raw_join_gid = os.environ.get("JOIN_GROUP_ID", "").strip()
+DEFAULT_JOIN_GROUP_ID = int(_raw_join_gid) if _raw_join_gid.lstrip("-").isdigit() else None
+
+# Shared set of all your own bot account IDs
+OWNER_IDS = set()
+
+# --- EXTRACT TELEGRAM LINKS FROM TEXT ---
+def extract_links(text):
+    found = []
+    if not text:
+        return found
+
+    # Private / Request-approval links (t.me/+hash or t.me/joinchat/hash)
+    for h in re.findall(r"(?:https?://)?(?:t\.me|telegram\.me)/(?:\+|joinchat/)([a-zA-Z0-9_-]+)", text):
+        found.append(("private", h))
+
+    # Public links (t.me/username)
+    ignore = {"joinchat", "addlist", "c", "s", "share", "proxy", "socks", "setlanguage"}
+    for u in re.findall(r"(?:https?://)?(?:t\.me|telegram\.me)/([a-zA-Z][a-zA-Z0-9_]{3,})", text):
+        if u.lower() not in ignore:
+            found.append(("public", u))
+
+    # @username mentions
+    for u in re.findall(r"(?<!\S)@([a-zA-Z][a-zA-Z0-9_]{3,})", text):
+        found.append(("public", u))
+
+    return found
 
 # --- SAFE BROADCAST: ALL GROUPS ---
 async def send_to_all_groups(client, msg_text):
@@ -57,12 +94,25 @@ async def run_account(key_name, session_str):
                 d.setdefault("schedules", [])
                 d.setdefault("replied_dms", [])
                 d.setdefault("dm_reply", "Hey, I'm a bit busy right now. I'll text you later.")
+                d.setdefault("join_group_id", DEFAULT_JOIN_GROUP_ID)
+                d.setdefault("auto_join_enabled", bool(DEFAULT_JOIN_GROUP_ID))
+                d.setdefault("joined_links", [])
+                d.setdefault("daily_join_date", "")
+                d.setdefault("daily_join_count", 0)
+                if DEFAULT_JOIN_GROUP_ID and not d.get("join_group_id"):
+                    d["join_group_id"] = DEFAULT_JOIN_GROUP_ID
+                    d["auto_join_enabled"] = True
                 return d
         return {
             "dm_reply": "Hey, I'm a bit busy right now. I'll text you later.",
             "replied_dms": [],
             "active_groups": [],
-            "schedules": []
+            "schedules": [],
+            "join_group_id": DEFAULT_JOIN_GROUP_ID,
+            "auto_join_enabled": bool(DEFAULT_JOIN_GROUP_ID),
+            "joined_links": [],
+            "daily_join_date": "",
+            "daily_join_count": 0
         }
 
     def save_data():
@@ -75,7 +125,44 @@ async def run_account(key_name, session_str):
     # --- VERSION CHECK ---
     @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*ping\s*$"))
     async def ping_cmd(event):
-        await event.edit(f"Bot is LIVE ({key_name}) - All features ready!")
+        await event.edit(f"Bot is LIVE ({key_name}) - All features + Daily AutoJoin ready!")
+
+    # --- AUTOMATIC DAILY AUTO-JOIN COMMANDS ---
+    @client.on(events.NewMessage(pattern=r"(?i)^\.\s*setjoingroup\s*$"))
+    async def set_join_group_cmd(event):
+        if not event.is_group or event.sender_id not in OWNER_IDS:
+            return
+        data["join_group_id"] = event.chat_id
+        data["auto_join_enabled"] = True
+        save_data()
+        if event.out:
+            await event.edit(
+                f"Auto-Join ENABLED for all IDs in this group!\n"
+                f"Group ID: `{event.chat_id}`\n"
+                f"Limit: {DAILY_JOIN_LIMIT} groups/day per ID.\n\n"
+                f"Tip: Add JOIN_GROUP_ID = {event.chat_id} in Render Environment so future IDs auto-start without commands."
+            )
+
+    @client.on(events.NewMessage(pattern=r"(?i)^\.\s*stopjoin\s*$"))
+    async def stop_join_cmd(event):
+        if event.sender_id not in OWNER_IDS:
+            return
+        data["auto_join_enabled"] = False
+        save_data()
+        if event.out:
+            await event.edit("Daily Auto-Join PAUSED for all IDs.")
+
+    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*joinstatus\s*$"))
+    async def join_status_cmd(event):
+        status = "ON" if data["auto_join_enabled"] else "OFF"
+        curr_date = datetime.now(IST).strftime("%Y-%m-%d")
+        today_count = data["daily_join_count"] if data["daily_join_date"] == curr_date else 0
+        await event.edit(
+            f"Auto-Join Status ({key_name}): {status}\n"
+            f"Group ID: {data['join_group_id']}\n"
+            f"Today's Joins: {today_count}/{DAILY_JOIN_LIMIT}\n"
+            f"Total Links Processed: {len(data['joined_links'])}"
+        )
 
     # --- MANAGE ACTIVE GROUPS LIST ---
     @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*addactive\s*$"))
@@ -274,14 +361,105 @@ async def run_account(key_name, session_str):
                 save_data()
             await asyncio.sleep(15)
 
+    # --- BACKGROUND DAILY AUTO-JOIN LOOP (10/DAY PER ID) ---
+    async def auto_join_loop():
+        await asyncio.sleep(random.uniform(15, 45))
+        while True:
+            try:
+                if not data["auto_join_enabled"] or not data["join_group_id"]:
+                    await asyncio.sleep(60)
+                    continue
+
+                curr_date = datetime.now(IST).strftime("%Y-%m-%d")
+                if data["daily_join_date"] != curr_date:
+                    data["daily_join_date"] = curr_date
+                    data["daily_join_count"] = 0
+                    save_data()
+
+                if data["daily_join_count"] >= DAILY_JOIN_LIMIT:
+                    await asyncio.sleep(900)  # Check again after 15 mins for next day
+                    continue
+
+                # Scan last 2000 messages in the common group for unjoined links (old + new)
+                links_map = {}
+                async for msg in client.iter_messages(data["join_group_id"], limit=2000):
+                    if msg.text:
+                        for ltype, val in extract_links(msg.text):
+                            key = f"{ltype}:{val.lower()}"
+                            if key not in data["joined_links"]:
+                                links_map[key] = (ltype, val)
+
+                targets = list(links_map.items())
+                if not targets:
+                    await asyncio.sleep(600)  # No new links right now; re-scan in 10 mins
+                    continue
+
+                random.shuffle(targets)
+                joined_now = 0
+                req_now = 0
+
+                for key, (ltype, val) in targets:
+                    if not data["auto_join_enabled"]:
+                        break
+                    if data["daily_join_count"] >= DAILY_JOIN_LIMIT:
+                        break
+                    try:
+                        if ltype == "private":
+                            await client(ImportChatInviteRequest(val))
+                        else:
+                            await client(JoinChannelRequest(val))
+                        joined_now += 1
+                        data["daily_join_count"] += 1
+                        data["joined_links"].append(key)
+                        save_data()
+                        await asyncio.sleep(random.uniform(75, 130))
+                    except InviteRequestSentError:
+                        req_now += 1
+                        data["daily_join_count"] += 1
+                        data["joined_links"].append(key)
+                        save_data()
+                        await asyncio.sleep(random.uniform(75, 130))
+                    except UserAlreadyParticipantError:
+                        data["joined_links"].append(key)
+                        save_data()
+                        await asyncio.sleep(4)
+                    except FloodWaitError as e:
+                        print(f"[{key_name}] FloodWait {e.seconds}s while joining.")
+                        await asyncio.sleep(e.seconds + 15)
+                    except Exception as e:
+                        data["joined_links"].append(key)
+                        save_data()
+                        print(f"[{key_name}] Skipped {val}: {e}")
+                        await asyncio.sleep(5)
+
+                if joined_now > 0 or req_now > 0:
+                    try:
+                        await client.send_message(
+                            "me",
+                            f"Daily Auto-Join Update ({key_name}):\n"
+                            f"- Joined: {joined_now}\n"
+                            f"- Requests Sent: {req_now}\n"
+                            f"- Today's Total: {data['daily_join_count']}/{DAILY_JOIN_LIMIT}"
+                        )
+                    except Exception:
+                        pass
+
+                await asyncio.sleep(300)
+            except Exception as e:
+                print(f"[{key_name}] Auto-join loop error: {e}")
+                await asyncio.sleep(120)
+
     try:
         await client.connect()
         if not await client.is_user_authorized():
             print(f"[{key_name}] Session expired/invalid! Skipping this ID.")
             await client.disconnect()
             return
+        me = await client.get_me()
+        OWNER_IDS.add(me.id)
         print(f"[{key_name}] Successfully started!")
         asyncio.create_task(scheduler_loop())
+        asyncio.create_task(auto_join_loop())
         await client.run_until_disconnected()
     except Exception as e:
         print(f"[{key_name}] Error/Stopped: {e}")
