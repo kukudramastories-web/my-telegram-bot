@@ -22,7 +22,7 @@ API_ID = int(os.environ.get("API_ID"))
 API_HASH = os.environ.get("API_HASH")
 PORT = int(os.environ.get("PORT", 8080))
 IST = pytz.timezone("Asia/Kolkata")
-DAILY_JOIN_LIMIT = 10
+DAILY_JOIN_LIMIT = 15
 
 # Optional permanent common group ID from Render Environment
 _raw_join_gid = os.environ.get("JOIN_GROUP_ID", "").strip()
@@ -97,8 +97,12 @@ async def run_account(key_name, session_str):
                 d.setdefault("join_group_id", DEFAULT_JOIN_GROUP_ID)
                 d.setdefault("auto_join_enabled", bool(DEFAULT_JOIN_GROUP_ID))
                 d.setdefault("joined_links", [])
+                d.setdefault("pending_links", [])
+                d.setdefault("has_initial_scan", False)
                 d.setdefault("daily_join_date", "")
                 d.setdefault("daily_join_count", 0)
+                d.setdefault("stickers", [])
+                d.setdefault("sticker_tasks", {})
                 if DEFAULT_JOIN_GROUP_ID and not d.get("join_group_id"):
                     d["join_group_id"] = DEFAULT_JOIN_GROUP_ID
                     d["auto_join_enabled"] = True
@@ -111,8 +115,12 @@ async def run_account(key_name, session_str):
             "join_group_id": DEFAULT_JOIN_GROUP_ID,
             "auto_join_enabled": bool(DEFAULT_JOIN_GROUP_ID),
             "joined_links": [],
+            "pending_links": [],
+            "has_initial_scan": False,
             "daily_join_date": "",
-            "daily_join_count": 0
+            "daily_join_count": 0,
+            "stickers": [],
+            "sticker_tasks": {}
         }
 
     def save_data():
@@ -121,11 +129,110 @@ async def run_account(key_name, session_str):
 
     data = load_data()
     client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
+    my_id = None
+
+    # --- ONE-TIME / MANUAL SCAN HELPER ---
+    async def scan_group_links(group_id, limit=1000):
+        existing_joined = set(data["joined_links"])
+        existing_pending = {item[0] for item in data["pending_links"]}
+        added = 0
+
+        async for msg in client.iter_messages(group_id, limit=limit):
+            if msg.text:
+                for ltype, val in extract_links(msg.text):
+                    key = f"{ltype}:{val.lower()}"
+                    if key not in existing_joined and key not in existing_pending:
+                        data["pending_links"].append([key, ltype, val])
+                        existing_pending.add(key)
+                        added += 1
+
+        data["has_initial_scan"] = True
+        save_data()
+        return added
 
     # --- VERSION CHECK ---
     @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*ping\s*$"))
     async def ping_cmd(event):
-        await event.edit(f"Bot is LIVE ({key_name}) - All features + Daily AutoJoin ready!")
+        await event.edit(f"Bot is LIVE ({key_name}) - AutoJoin + Sticker Rotation ready!")
+
+    # --- STICKER ROTATION COMMANDS ---
+    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*addsticker\s*$"))
+    async def add_sticker_cmd(event):
+        reply = await event.get_reply_message()
+        if not reply or not reply.sticker:
+            await event.edit("Reply to a sticker with .addsticker")
+            return
+
+        if event.is_private and event.chat_id == my_id:
+            saved_id = reply.id
+        else:
+            saved_msg = await client.send_file("me", reply.media)
+            saved_id = saved_msg.id
+
+        if saved_id not in data["stickers"]:
+            data["stickers"].append(saved_id)
+            save_data()
+        await event.edit(f"Sticker added! Total saved: {len(data['stickers'])}")
+        if event.is_group:
+            await asyncio.sleep(3)
+            await event.delete()
+
+    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*clearstickers\s*$"))
+    async def clear_stickers_cmd(event):
+        data["stickers"] = []
+        save_data()
+        await event.edit("All saved stickers cleared.")
+
+    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*startsticker\s+(\d+)\s*$"))
+    async def start_sticker_cmd(event):
+        if not event.is_group:
+            await event.edit("Use .startsticker <minutes> inside the target group.")
+            return
+        if not data["stickers"]:
+            await event.edit("No stickers saved yet. Reply to stickers with .addsticker first.")
+            return
+        mins = int(event.pattern_match.group(1))
+        if mins < 1:
+            mins = 1
+        cid = str(event.chat_id)
+        data["sticker_tasks"][cid] = {
+            "interval": mins,
+            "next_run": time.time() + 10,
+            "last_idx": -1
+        }
+        save_data()
+        await event.edit(f"Sticker rotation started: every {mins} min(s) in this group.")
+        await asyncio.sleep(3)
+        await event.delete()
+
+    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*stopsticker\s*$"))
+    async def stop_sticker_cmd(event):
+        cid = str(event.chat_id)
+        if cid in data["sticker_tasks"]:
+            del data["sticker_tasks"][cid]
+            save_data()
+            await event.edit("Sticker rotation stopped in this group.")
+        else:
+            await event.edit("Sticker rotation is not running in this group.")
+        if event.is_group:
+            await asyncio.sleep(3)
+            await event.delete()
+
+    @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*stickerstatus\s*$"))
+    async def sticker_status_cmd(event):
+        lines = [
+            f"Sticker Status ({key_name}):",
+            f"- Saved Stickers: {len(data['stickers'])}",
+            f"- Active Groups: {len(data['sticker_tasks'])}"
+        ]
+        for cid, info in data["sticker_tasks"].items():
+            try:
+                ent = await client.get_entity(int(cid))
+                title = getattr(ent, "title", cid)
+            except Exception:
+                title = cid
+            lines.append(f"  • {title}: every {info['interval']}m")
+        await event.edit("\n".join(lines))
 
     # --- AUTOMATIC DAILY AUTO-JOIN COMMANDS ---
     @client.on(events.NewMessage(pattern=r"(?i)^\.\s*setjoingroup\s*$"))
@@ -136,11 +243,30 @@ async def run_account(key_name, session_str):
         data["auto_join_enabled"] = True
         save_data()
         if event.out:
+            await event.edit("Scanning all links once and enabling Daily Auto-Join...")
+        added = await scan_group_links(event.chat_id, limit=1000)
+        if event.out:
             await event.edit(
-                f"Auto-Join ENABLED for all IDs in this group!\n"
+                f"Auto-Join ENABLED for all IDs!\n"
                 f"Group ID: `{event.chat_id}`\n"
-                f"Limit: {DAILY_JOIN_LIMIT} groups/day per ID.\n\n"
-                f"Tip: Add JOIN_GROUP_ID = {event.chat_id} in Render Environment so future IDs auto-start without commands."
+                f"New links saved: {added} | Total Queue: {len(data['pending_links'])}\n"
+                f"Limit: {DAILY_JOIN_LIMIT} groups/day per ID (no daily scanning).\n"
+                f"Use .scanlinks whenever you upload new links."
+            )
+
+    @client.on(events.NewMessage(pattern=r"(?i)^\.\s*scanlinks\s*$"))
+    async def scan_links_cmd(event):
+        if not event.is_group or event.sender_id not in OWNER_IDS:
+            return
+        data["join_group_id"] = event.chat_id
+        if event.out:
+            await event.edit("Scanning group for new links across all IDs...")
+        added = await scan_group_links(event.chat_id, limit=1000)
+        if event.out:
+            await event.edit(
+                f"Scan Complete!\n"
+                f"New links added: {added}\n"
+                f"Total Pending in Queue: {len(data['pending_links'])}"
             )
 
     @client.on(events.NewMessage(pattern=r"(?i)^\.\s*stopjoin\s*$"))
@@ -161,7 +287,8 @@ async def run_account(key_name, session_str):
             f"Auto-Join Status ({key_name}): {status}\n"
             f"Group ID: {data['join_group_id']}\n"
             f"Today's Joins: {today_count}/{DAILY_JOIN_LIMIT}\n"
-            f"Total Links Processed: {len(data['joined_links'])}"
+            f"Pending in Queue: {len(data['pending_links'])}\n"
+            f"Total Processed: {len(data['joined_links'])}"
         )
 
     # --- MANAGE ACTIVE GROUPS LIST ---
@@ -361,48 +488,81 @@ async def run_account(key_name, session_str):
                 save_data()
             await asyncio.sleep(15)
 
-    # --- BACKGROUND DAILY AUTO-JOIN LOOP (10/DAY PER ID) ---
+    # --- BACKGROUND STICKER ROTATION LOOP ---
+    async def sticker_loop():
+        while True:
+            now_ts = time.time()
+            changed = False
+
+            if data["stickers"] and data["sticker_tasks"]:
+                for cid, task in list(data["sticker_tasks"].items()):
+                    if now_ts >= task.get("next_run", 0):
+                        try:
+                            total = len(data["stickers"])
+                            last_idx = task.get("last_idx", -1)
+                            if total > 1:
+                                choices = [i for i in range(total) if i != last_idx]
+                                idx = random.choice(choices)
+                            else:
+                                idx = 0
+
+                            msg_id = data["stickers"][idx]
+                            saved_msg = await client.get_messages("me", ids=msg_id)
+                            if saved_msg and saved_msg.media:
+                                await client.send_file(int(cid), saved_msg.media)
+                                task["last_idx"] = idx
+                                task["next_run"] = time.time() + (task["interval"] * 60) + random.uniform(5, 15)
+                                changed = True
+                            else:
+                                # Sticker deleted from Saved Messages; remove it
+                                data["stickers"].pop(idx)
+                                changed = True
+                        except FloodWaitError as e:
+                            task["next_run"] = time.time() + e.seconds + 10
+                            changed = True
+                        except Exception as e:
+                            print(f"[{key_name}] Sticker send error in {cid}: {e}")
+                            task["next_run"] = time.time() + (task["interval"] * 60)
+                            changed = True
+
+            if changed:
+                save_data()
+            await asyncio.sleep(10)
+
+    # --- BACKGROUND DAILY AUTO-JOIN LOOP (QUEUE BASED, NO DAILY SCAN) ---
     async def auto_join_loop():
-        await asyncio.sleep(random.uniform(15, 45))
+        await asyncio.sleep(random.uniform(20, 60))
         while True:
             try:
                 if not data["auto_join_enabled"] or not data["join_group_id"]:
-                    await asyncio.sleep(60)
+                    await asyncio.sleep(300)
                     continue
+
+                if not data["has_initial_scan"] and not data["pending_links"]:
+                    await scan_group_links(data["join_group_id"], limit=1000)
 
                 curr_date = datetime.now(IST).strftime("%Y-%m-%d")
-                if data["daily_join_date"] != curr_date:
-                    data["daily_join_date"] = curr_date
-                    data["daily_join_count"] = 0
-                    save_data()
-
-                if data["daily_join_count"] >= DAILY_JOIN_LIMIT:
-                    await asyncio.sleep(900)  # Check again after 15 mins for next day
+                if data["daily_join_date"] == curr_date:
+                    await asyncio.sleep(3600)
                     continue
 
-                # Scan last 2000 messages in the common group for unjoined links (old + new)
-                links_map = {}
-                async for msg in client.iter_messages(data["join_group_id"], limit=2000):
-                    if msg.text:
-                        for ltype, val in extract_links(msg.text):
-                            key = f"{ltype}:{val.lower()}"
-                            if key not in data["joined_links"]:
-                                links_map[key] = (ltype, val)
-
-                targets = list(links_map.items())
-                if not targets:
-                    await asyncio.sleep(600)  # No new links right now; re-scan in 10 mins
+                if not data["pending_links"]:
+                    await asyncio.sleep(3600)
                     continue
 
-                random.shuffle(targets)
+                data["daily_join_date"] = curr_date
+                data["daily_join_count"] = 0
+                random.shuffle(data["pending_links"])
+                save_data()
+
                 joined_now = 0
                 req_now = 0
 
-                for key, (ltype, val) in targets:
+                while data["pending_links"] and data["daily_join_count"] < DAILY_JOIN_LIMIT:
                     if not data["auto_join_enabled"]:
                         break
-                    if data["daily_join_count"] >= DAILY_JOIN_LIMIT:
-                        break
+
+                    key, ltype, val = data["pending_links"].pop(0)
                     try:
                         if ltype == "private":
                             await client(ImportChatInviteRequest(val))
@@ -422,15 +582,17 @@ async def run_account(key_name, session_str):
                     except UserAlreadyParticipantError:
                         data["joined_links"].append(key)
                         save_data()
-                        await asyncio.sleep(4)
+                        await asyncio.sleep(3)
                     except FloodWaitError as e:
+                        data["pending_links"].insert(0, [key, ltype, val])
+                        save_data()
                         print(f"[{key_name}] FloodWait {e.seconds}s while joining.")
                         await asyncio.sleep(e.seconds + 15)
                     except Exception as e:
                         data["joined_links"].append(key)
                         save_data()
                         print(f"[{key_name}] Skipped {val}: {e}")
-                        await asyncio.sleep(5)
+                        await asyncio.sleep(4)
 
                 if joined_now > 0 or req_now > 0:
                     try:
@@ -439,15 +601,16 @@ async def run_account(key_name, session_str):
                             f"Daily Auto-Join Update ({key_name}):\n"
                             f"- Joined: {joined_now}\n"
                             f"- Requests Sent: {req_now}\n"
-                            f"- Today's Total: {data['daily_join_count']}/{DAILY_JOIN_LIMIT}"
+                            f"- Today's Total: {data['daily_join_count']}/{DAILY_JOIN_LIMIT}\n"
+                            f"- Remaining in Queue: {len(data['pending_links'])}"
                         )
                     except Exception:
                         pass
 
-                await asyncio.sleep(300)
+                await asyncio.sleep(3600)
             except Exception as e:
                 print(f"[{key_name}] Auto-join loop error: {e}")
-                await asyncio.sleep(120)
+                await asyncio.sleep(600)
 
     try:
         await client.connect()
@@ -456,9 +619,11 @@ async def run_account(key_name, session_str):
             await client.disconnect()
             return
         me = await client.get_me()
-        OWNER_IDS.add(me.id)
+        my_id = me.id
+        OWNER_IDS.add(my_id)
         print(f"[{key_name}] Successfully started!")
         asyncio.create_task(scheduler_loop())
+        asyncio.create_task(sticker_loop())
         asyncio.create_task(auto_join_loop())
         await client.run_until_disconnected()
     except Exception as e:
