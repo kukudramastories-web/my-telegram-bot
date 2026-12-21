@@ -165,14 +165,6 @@ def get_msg_preview(event, max_len=250):
         return "[Document / Media]"
     return "[Empty / Service message]"
 
-def build_msg_link(chat_id, chat_username, msg_id):
-    if chat_username:
-        return f"https://t.me/{chat_username}/{msg_id}"
-    cid_str = str(chat_id)
-    if cid_str.startswith("-100"):
-        return f"https://t.me/c/{cid_str[4:]}/{msg_id}"
-    return ""
-
 # --- EXTRACT TELEGRAM LINKS FROM TEXT ---
 def extract_links(text):
     found = []
@@ -376,7 +368,6 @@ async def run_account(key_name, session_str):
     data = load_data()
     client = TelegramClient(StringSession(session_str), API_ID, API_HASH)
     my_id = None
-    my_username = None
 
     async def get_group_title(target, cid_int):
         title = getattr(target, "title", None)
@@ -389,20 +380,10 @@ async def run_account(key_name, session_str):
             return str(cid_int)
 
     async def mark_sticker_blocked(cid_int, target=None, source="daily"):
-        is_new = cid_int not in data["no_sticker_groups"]
-        if is_new:
+        # Track silently so fallback text / rotating stop still work (no BotFather alert)
+        if cid_int not in data["no_sticker_groups"]:
             data["no_sticker_groups"].append(cid_int)
             save_data()
-            title = await get_group_title(target, cid_int)
-            action = "Fallback text used" if source == "daily" else "Rotating sticker task stopped"
-            emit_status_alert(
-                cid_int,
-                "STICKER_BLOCKED",
-                f"[STICKER BLOCKED] {key_name}\n"
-                f"Group: {title}\n"
-                f"Group ID: {cid_int}\n"
-                f"Action: {action}"
-            )
 
     # --- HANDLE STICKER ALLOWED / DELETED ---
     async def handle_sticker_allowed(cid_int, target):
@@ -540,47 +521,12 @@ async def run_account(key_name, session_str):
                     except Exception:
                         pass
 
-    # --- REAL-TIME GROUP TAG / REPLY ALERT ---
-    @client.on(events.NewMessage(incoming=True, func=lambda e: e.is_group and e.mentioned))
-    async def group_tag_alert(event):
-        if not data.get("log_alerts_enabled", True) or not is_log_configured():
-            return
-        if LOG_CHAT_ID is not None and event.chat_id == LOG_CHAT_ID:
-            return
-        if data.get("join_group_id") and event.chat_id == int(data["join_group_id"]):
-            return
-
-        sender = await event.get_sender()
-        if sender and sender.id in OWNER_IDS:
-            return
-
-        chat = await event.get_chat()
-        group_title = getattr(chat, "title", None) or str(event.chat_id)
-        group_username = getattr(chat, "username", None)
-        raw_txt = (getattr(event, "raw_text", None) or "").lower()
-
-        if my_username and f"@{my_username.lower()}" in raw_txt:
-            kind = "TAG"
-        elif event.is_reply:
-            kind = "REPLY"
-        else:
-            kind = "TAG"
-
-        link = build_msg_link(event.chat_id, group_username, event.id)
-        lines = [
-            f"[{kind}] {key_name}",
-            f"Group: {group_title}",
-            f"From: {format_user_label(sender)}",
-            f"Msg: {get_msg_preview(event)}"
-        ]
-        if link:
-            lines.append(f"Link: {link}")
-        emit_alert("\n".join(lines))
-
     # --- REAL-TIME KICK/BAN ALERT (BASIC GROUPS) ---
     @client.on(events.ChatAction)
     async def on_chat_action(event):
         if my_id is None or not event.is_group:
+            return
+        if not data.get("log_alerts_enabled", True) or not is_log_configured():
             return
         if not event.user_kicked:
             return
@@ -600,7 +546,7 @@ async def run_account(key_name, session_str):
             f"Source: Live group update"
         )
 
-    # --- REAL-TIME MUTE/BAN/KICK ALERT (SUPERGROUPS) ---
+    # --- REAL-TIME BAN/KICK/MUTE ALERT ONLY (SUPERGROUPS) ---
     @client.on(events.Raw(types.UpdateChannelParticipant))
     async def on_channel_participant(update):
         if my_id is None or getattr(update, "user_id", None) != my_id:
@@ -637,10 +583,6 @@ async def run_account(key_name, session_str):
                 event_type = "MUTE"
                 label = "MUTE"
                 detail = f"Muted in supergroup ({duration_txt})"
-            elif nr.send_stickers and not (pr and pr.send_stickers):
-                event_type = "STICKER_BLOCKED"
-                label = "STICKER MUTE"
-                detail = f"Stickers restricted ({duration_txt})"
         elif isinstance(new_p, types.ChannelParticipantLeft) and actor_id and actor_id != my_id:
             event_type = "BAN"
             label = "KICKED"
@@ -878,7 +820,7 @@ async def run_account(key_name, session_str):
     @client.on(events.NewMessage(outgoing=True, pattern=r"(?i)^\.\s*ping\s*$"))
     async def ping_cmd(event):
         await event.edit(
-            f"Bot is LIVE ({key_name}) - Daily Stickers + AutoJoin/AutoLeave + BotFather Alerts ready!"
+            f"Bot is LIVE ({key_name}) - Alerts: BAN/MUTE/DM only!"
         )
 
     # --- BOTFATHER ALERT COMMANDS ---
@@ -891,6 +833,7 @@ async def run_account(key_name, session_str):
             f"- Env Configured: {configured}\n"
             f"- Log Chat ID: {LOG_CHAT_ID}\n"
             f"- Alerts for this ID: {enabled}\n"
+            f"- Active Alerts: BAN/KICK, MUTE, DM only\n"
             f"- DM Cooldown: {DM_ALERT_COOLDOWN_SECS // 60} min/user\n"
             f"- Pending Queue: {LOG_QUEUE.qsize()}"
         )
@@ -902,7 +845,7 @@ async def run_account(key_name, session_str):
             return
         await event.edit("Sending test alert via BotFather bot...")
         ok, info = await send_bot_api_direct(
-            f"[TEST] {key_name}\nBotFather notification system is working!"
+            f"[TEST] {key_name}\nBotFather notification system is working (BAN/MUTE/DM only)!"
         )
         if ok:
             await event.edit("Test alert sent! Check your private notification group.")
@@ -926,7 +869,7 @@ async def run_account(key_name, session_str):
     async def cleanup_cmd(event):
         cleanup_backend_data(force_gc=True)
         file_kb = round(os.path.getsize(data_file) / 1024, 1) if os.path.exists(data_file) else 0
-        alerts_state = "ON" if (is_log_configured() and data.get("log_alerts_enabled", True)) else "OFF"
+        alerts_state = "ON (BAN/MUTE/DM)" if (is_log_configured() and data.get("log_alerts_enabled", True)) else "OFF"
         await event.edit(
             f"Backend Cleanup Done ({key_name}):\n"
             f"- Data file size: {file_kb} KB\n"
@@ -1639,7 +1582,6 @@ async def run_account(key_name, session_str):
             return
         me = await client.get_me()
         my_id = me.id
-        my_username = me.username
         OWNER_IDS.add(my_id)
         cleanup_backend_data(force_gc=True)
         print(f"[{key_name}] Successfully started!")
